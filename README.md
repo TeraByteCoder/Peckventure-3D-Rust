@@ -64,6 +64,7 @@ cargo run --release -- --bench
 | `E` | Trade with Kuno |
 | `M` | World map (scroll to zoom) |
 | `F3` | Toggle FPS & renderer telemetry |
+| `F4` | Toggle debug mode (invulnerable, no hearts; double-tap `Space` to fly — `Space` up, `Shift` down) |
 | `Esc` | Pause / close overlay |
 
 ## Project Layout

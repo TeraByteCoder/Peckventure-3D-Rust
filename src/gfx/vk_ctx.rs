@@ -1,4 +1,4 @@
-//! Vulkan-Basis: Instance, Surface (Xlib/Xcb/Wayland via raw-window-handle),
+//! Vulkan-Basis: Instance, Surface (Xlib/Xcb/Wayland/Win32 via raw-window-handle),
 //! Device, Queue, CommandPool, Buffer/Image-Helfer, Mipmap-Generator & Swapchain.
 
 use ash::{khr, vk, Device, Entry, Instance};
@@ -69,15 +69,20 @@ pub struct VkContext {
 impl VkContext {
     pub fn new(window: &Window) -> Self {
         unsafe {
-            let entry = Entry::load().expect("libvulkan.so konnte nicht geladen werden");
+            let entry = Entry::load().expect("Vulkan-Bibliothek (libvulkan.so / vulkan-1.dll) konnte nicht geladen werden");
             let disp_handle = window.display_handle().expect("display_handle fehlgeschlagen").as_raw();
             let win_handle = window.window_handle().expect("window_handle fehlgeschlagen").as_raw();
 
             let mut inst_exts = vec![khr::surface::NAME.as_ptr()];
             match disp_handle {
+                #[cfg(unix)]
                 RawDisplayHandle::Xlib(_) => inst_exts.push(khr::xlib_surface::NAME.as_ptr()),
+                #[cfg(unix)]
                 RawDisplayHandle::Xcb(_) => inst_exts.push(khr::xcb_surface::NAME.as_ptr()),
+                #[cfg(unix)]
                 RawDisplayHandle::Wayland(_) => inst_exts.push(khr::wayland_surface::NAME.as_ptr()),
+                #[cfg(windows)]
+                RawDisplayHandle::Windows(_) => inst_exts.push(khr::win32_surface::NAME.as_ptr()),
                 _ => panic!("Nicht unterstütztes Display-Handle für Vulkan-Surface"),
             }
 
@@ -586,6 +591,7 @@ unsafe fn create_surface(
     win: RawWindowHandle,
 ) -> vk::SurfaceKHR {
     match (disp, win) {
+        #[cfg(unix)]
         (RawDisplayHandle::Xlib(d), RawWindowHandle::Xlib(w)) => {
             let loader = khr::xlib_surface::Instance::new(entry, instance);
             let info = vk::XlibSurfaceCreateInfoKHR::default()
@@ -593,6 +599,7 @@ unsafe fn create_surface(
                 .window(w.window);
             loader.create_xlib_surface(&info, None).expect("Xlib Vulkan Surface fehlgeschlagen")
         }
+        #[cfg(unix)]
         (RawDisplayHandle::Xcb(d), RawWindowHandle::Xcb(w)) => {
             let loader = khr::xcb_surface::Instance::new(entry, instance);
             let info = vk::XcbSurfaceCreateInfoKHR::default()
@@ -600,12 +607,21 @@ unsafe fn create_surface(
                 .window(w.window.get());
             loader.create_xcb_surface(&info, None).expect("Xcb Vulkan Surface fehlgeschlagen")
         }
+        #[cfg(unix)]
         (RawDisplayHandle::Wayland(d), RawWindowHandle::Wayland(w)) => {
             let loader = khr::wayland_surface::Instance::new(entry, instance);
             let info = vk::WaylandSurfaceCreateInfoKHR::default()
                 .display(d.display.as_ptr() as *mut _)
                 .surface(w.surface.as_ptr() as *mut _);
             loader.create_wayland_surface(&info, None).expect("Wayland Vulkan Surface fehlgeschlagen")
+        }
+        #[cfg(windows)]
+        (RawDisplayHandle::Windows(_), RawWindowHandle::Win32(w)) => {
+            let loader = khr::win32_surface::Instance::new(entry, instance);
+            let info = vk::Win32SurfaceCreateInfoKHR::default()
+                .hinstance(w.hinstance.map(|h| h.get()).unwrap_or(0))
+                .hwnd(w.hwnd.get());
+            loader.create_win32_surface(&info, None).expect("Win32 Vulkan Surface fehlgeschlagen")
         }
         _ => panic!("Unpassende Display-/Window-Handle-Kombination für Vulkan-Surface"),
     }

@@ -1,4 +1,4 @@
-//! Persistenz (JSON-Spielstand + RLE-Base64-Welt + Einstellungen) unter `~/.local/share/peckventure-3d-rs/`.
+//! Persistenz (JSON-Spielstand + Edit-Liste + Einstellungen) unter `~/.local/share/peckventure-3d-rs/`.
 
 use crate::game::{GameSettings, GameState, Slot, Stats};
 use crate::world::World;
@@ -10,8 +10,8 @@ struct SaveData {
     version: u32,
     seed: u32,
     spawn: [i32; 3],
-    rooms: Vec<[i32; 5]>,
-    world_rle: String,
+    #[serde(default)]
+    edits: Vec<(i32, i32, i32, u8)>,
     time: f32,
     day: u32,
     play_secs: f32,
@@ -69,11 +69,10 @@ pub fn save_settings(s: &GameSettings) {
 pub fn save_game(world: &World, gs: &GameState) -> Result<(), String> {
     std::fs::create_dir_all(dir()).map_err(|e| e.to_string())?;
     let data = SaveData {
-        version: 1,
+        version: 2,
         seed: world.seed,
         spawn: world.spawn,
-        rooms: world.rooms.clone(),
-        world_rle: world.serialize(),
+        edits: world.edits_flat(),
         time: gs.time,
         day: gs.day,
         play_secs: gs.play_secs,
@@ -103,7 +102,7 @@ pub fn save_game(world: &World, gs: &GameState) -> Result<(), String> {
 pub fn load_game(world: &mut World, gs: &mut GameState) -> Result<(), String> {
     let raw = std::fs::read_to_string(save_path()).map_err(|e| e.to_string())?;
     let data: SaveData = serde_json::from_str(&raw).map_err(|e| e.to_string())?;
-    world.deserialize(&data.world_rle, data.seed, data.spawn, data.rooms)?;
+    world.load_state(data.seed, data.spawn, data.edits)?;
     gs.time = data.time;
     gs.day = data.day;
     gs.play_secs = data.play_secs;

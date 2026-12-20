@@ -1,11 +1,16 @@
 #version 450
 
 layout(location = 0) in vec3 aPos;
-layout(location = 1) in vec4 aCol; // rgb = sRGB/255 (normalized), a = shade/255
+layout(location = 1) in vec4 aCol;   // rgb = Tint, a = Shade
+layout(location = 2) in uint aLayer;
+layout(location = 3) in uint aFlags; // 1 = Wasser, 2 = Baum
 
-layout(set = 0, binding = 0, std140) uniform FrameUbo {
+layout(set = 0, binding = 2, std140) uniform FrameUbo {
     mat4 uViewProj;
+    mat4 uInvViewProj;
+    mat4 uPrevViewProj;
     mat4 uShadowM;
+    mat4 uShadowMFar;
     vec4 uCamPos;
     vec4 uSkyCol;
     vec4 uAmb;
@@ -13,20 +18,20 @@ layout(set = 0, binding = 0, std140) uniform FrameUbo {
     vec4 uFogCol;
     vec4 uSunDir;
     vec4 uParams0; // time, fogFar, under, flash
-    vec4 uParams1; // shadowOn, nearFade, 0, 0
+    vec4 uParams1; // shadowOn, nearFade, volValid, frameIdx
 };
 
-layout(location = 0) out vec3 vCol;
+layout(location = 0) out vec3 vWPos;
 layout(location = 1) out float vShade;
-layout(location = 2) out vec3 vWPos;
-layout(location = 3) out float vFlags;
+layout(location = 2) flat out uint vSide;
+layout(location = 3) flat out uint vLayer;
+layout(location = 4) flat out uint vFlags;
 
 void main() {
-    // sRGB -> linear
-    vCol = pow(max(aCol.rgb, vec3(0.0)), vec3(2.2));
-    vShade = aCol.a;
     vWPos = aPos;
-    // Flag via exakter Wasserhöhe (30.875)
-    vFlags = (abs(aPos.y - 30.875) < 0.02 && aCol.b > aCol.r + 0.1) ? 1.0 : 0.0;
+    vShade = aCol.a;
+    vSide = uint(floor(aCol.r * 255.0 + 0.5));
+    vLayer = aLayer;
+    vFlags = aFlags;
     gl_Position = uViewProj * vec4(aPos, 1.0);
 }

@@ -12,7 +12,10 @@ layout(location = 7) in vec4 iEm;  // rgb emissive, a = unlit
 
 layout(set = 0, binding = 0, std140) uniform FrameUbo {
     mat4 uViewProj;
+    mat4 uInvViewProj;
+    mat4 uPrevViewProj;
     mat4 uShadowM;
+    mat4 uShadowMFar;
     vec4 uCamPos;
     vec4 uSkyCol;
     vec4 uAmb;
@@ -20,7 +23,7 @@ layout(set = 0, binding = 0, std140) uniform FrameUbo {
     vec4 uFogCol;
     vec4 uSunDir;
     vec4 uParams0; // time, fogFar, under, flash
-    vec4 uParams1; // shadowOn, nearFade, 0, 0
+    vec4 uParams1; // shadowOn, nearFade, volValid, frameIdx
 };
 
 layout(location = 0) out vec3 vNorm;
@@ -29,6 +32,7 @@ layout(location = 2) out float vAlpha;
 layout(location = 3) out vec3 vEm;
 layout(location = 4) out float vUnlit;
 layout(location = 5) out float vDist;
+layout(location = 6) out vec3 vWPos;
 
 void main() {
     mat4 M = mat4(iM0, iM1, iM2, iM3);
@@ -38,6 +42,7 @@ void main() {
     vAlpha = iCol.a;
     vEm = iEm.rgb;
     vUnlit = iEm.a;
+    vWPos = wp.xyz;
     vDist = length(wp.xyz - uCamPos.xyz);
     gl_Position = uViewProj * wp;
 }

@@ -189,8 +189,8 @@ pub fn draw_controls(ui: &mut VkUi, input: &Input, gs: &mut GameState) {
     let vw = ui.vw;
     let vh = ui.vh;
     ui.rect(0.0, 0.0, vw, vh, Color::rgba_f(0, 0, 0, 0.65));
-    let pw = 250.0;
-    let ph = 186.0;
+    let pw = 260.0;
+    let ph = 196.0;
     let px = ((vw - pw) * 0.5).round();
     let py = ((vh - ph) * 0.5).round();
     draw_panel(ui, px, py, pw, ph);
@@ -206,6 +206,7 @@ pub fn draw_controls(ui: &mut VkUi, input: &Input, gs: &mut GameState) {
         ("V", "1st- / 3rd-Person wechseln"),
         ("Tab / E / M", "Rucksack / Kuno / Karte"),
         ("F3 / Esc", "FPS-Anzeige / Pause"),
+        ("F4 / 2× Space", "Debugmodus: unverwundbar + Flug"),
     ];
     for (i, (k, d)) in lines.iter().enumerate() {
         let y = py + 24.0 + i as f32 * 13.0;

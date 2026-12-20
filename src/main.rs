@@ -14,7 +14,7 @@ mod world;
 use crate::data::icons::IconAtlas;
 use crate::data::textures::TextureAtlas;
 use crate::world::mesher::{build_section, TexLookup};
-use crate::world::{World, CS, NCX, NCY, NCZ};
+use crate::world::{sec_key, World, CS, NCY};
 use std::time::Instant;
 
 fn run_bench() {
@@ -27,12 +27,13 @@ fn run_bench() {
     let init_ms = t0.elapsed().as_secs_f64() * 1000.0;
 
     let t1 = Instant::now();
-    let world = World::generate(123456);
+    let mut world = World::generate(123456);
+    let pcx = world.spawn[0].div_euclid(CS as i32);
+    let pcz = world.spawn[2].div_euclid(CS as i32);
+    world.ensure_chunks_rect(pcx - 7, pcz - 7, pcx + 7, pcz + 7);
     let worldgen_ms = t1.elapsed().as_secs_f64() * 1000.0;
 
-    // Alle Chunks um den Spawn (Radius 6 Chunks = 96 m Sichtweite, exakt Preset "Mittel"!) meshen
-    let pcx = world.spawn[0] as usize / CS;
-    let pcz = world.spawn[2] as usize / CS;
+    // Alle Sektionen um den Spawn (Radius 6 Chunks = 96 m Sichtweite, Preset "Mittel")
     let mut sections_built = 0usize;
     let mut raw_quads = 0usize;
     let mut greedy_quads = 0usize;
@@ -43,11 +44,10 @@ fn run_bench() {
     for dz in -6i32..=6 {
         for dx in -6i32..=6 {
             if dx * dx + dz * dz > 36 { continue; }
-            let cx = pcx as i32 + dx;
-            let cz = pcz as i32 + dz;
-            if cx < 0 || cz < 0 || cx >= NCX as i32 || cz >= NCZ as i32 { continue; }
-            for cy in 0..NCY {
-                let m = build_section(&world, &tex_lookup, cx as usize, cy, cz as usize);
+            let cx = pcx + dx;
+            let cz = pcz + dz;
+            for cy in 0..NCY as i32 {
+                let m = build_section(&world, &tex_lookup, cx, cy, cz);
                 sections_built += 1;
                 raw_quads += m.raw_quads;
                 greedy_quads += m.greedy_quads;
@@ -66,11 +66,10 @@ fn run_bench() {
     for dz in -6i32..=6 {
         for dx in -6i32..=6 {
             if dx * dx + dz * dz > 36 { continue; }
-            let cx = pcx as i32 + dx;
-            let cz = pcz as i32 + dz;
-            if cx < 0 || cz < 0 || cx >= NCX as i32 || cz >= NCZ as i32 { continue; }
-            for cy in 0..NCY {
-                keys.push((cx as usize, cy, cz as usize));
+            let cx = pcx + dx;
+            let cz = pcz + dz;
+            for cy in 0..NCY as i32 {
+                keys.push(sec_key(cx, cy, cz));
             }
         }
     }
@@ -91,20 +90,22 @@ fn run_bench() {
     let mesh_par_ms = t2p.elapsed().as_secs_f64() * 1000.0;
 
     let t3 = Instant::now();
-    let b64 = world.serialize();
+    let edits = world.edits_flat();
     let ser_ms = t3.elapsed().as_secs_f64() * 1000.0;
 
     let t4 = Instant::now();
-    let mut w2 = World::empty();
-    w2.deserialize(&b64, world.seed, world.spawn, world.rooms.clone()).unwrap();
+    let mut w2 = World::generate(world.seed);
+    w2.load_state(world.seed, world.spawn, edits.clone()).unwrap();
     let deser_ms = t4.elapsed().as_secs_f64() * 1000.0;
 
     let t5 = Instant::now();
-    let _map = world.build_map_rgba();
+    let _map = world.build_map_rgba(world.spawn[0] as f32, world.spawn[2] as f32);
     let map_ms = t5.elapsed().as_secs_f64() * 1000.0;
 
     let t6 = Instant::now();
-    let lod = crate::world::lod::build_lod_mesh(world.seed);
+    let rc = 6i32;
+    let hole = [(pcx - rc) * CS as i32, (pcz - rc) * CS as i32, (pcx + rc + 1) * CS as i32, (pcz + rc + 1) * CS as i32];
+    let lod = crate::world::lod::build_lod_mesh(world.seed, hole, &tex_lookup);
     let lod_ms = t6.elapsed().as_secs_f64() * 1000.0;
     let lod_vram_mb = (lod.verts.len() * std::mem::size_of::<crate::world::lod::LodVert>()
         + lod.indices.len() * 4) as f64 / (1024.0 * 1024.0);
@@ -116,7 +117,7 @@ fn run_bench() {
 
     println!("=== PECKVENTURE 3D RUST BENCH ===");
     println!("threads_avail     : {}", std::thread::available_parallelism().map(|n| n.get()).unwrap_or(1));
-    println!("world_voxels      : {} (384x96x384)", crate::world::TOTAL_VOXELS);
+    println!("chunks_loaded     : {} ({} voxel)", world.chunks.len(), world.chunks.len() * CS * CS * crate::world::WY);
     println!("init_assets_ms    : {:.2}", init_ms);
     println!("worldgen_ms       : {:.2}", worldgen_ms);
     println!("sections_r6       : {}", sections_built);
@@ -126,14 +127,13 @@ fn run_bench() {
     println!("greedy_quads      : {} ({:.1}% weniger Quads)", greedy_quads, reduction);
     println!("mesh_vram_mb      : {:.2} (16B Vertex + u16 Index)", vram_bytes as f64 / (1024.0 * 1024.0));
     println!("lod_3km_ms        : {:.2} ({} cells, {} verts, {:.2} MB VRAM)", lod_ms, lod.cell_count, lod.verts.len(), lod_vram_mb);
-    println!("serialize_ms      : {:.2} ({:.2} MB Base64)", ser_ms, b64.len() as f64 / (1024.0 * 1024.0));
-    println!("deserialize_ms    : {:.2}", deser_ms);
+    println!("edits_flat_ms     : {:.2} ({} edits)", ser_ms, edits.len());
+    println!("edits_load_ms     : {:.2}", deser_ms);
     println!("minimap_ms        : {:.2}", map_ms);
     println!("total_bench_ms    : {:.2}", t_total.elapsed().as_secs_f64() * 1000.0);
     println!("rss_mb            : {:.2}", rss_kb as f64 / 1024.0);
     println!("hwm_mb            : {:.2}", hwm_kb as f64 / 1024.0);
 }
-
 fn read_vm_status_kb(key: &str) -> usize {
     std::fs::read_to_string("/proc/self/status")
         .ok()

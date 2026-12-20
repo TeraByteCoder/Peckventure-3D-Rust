@@ -13,7 +13,7 @@ pub mod vk_arena;
 pub mod vk_ctx;
 
 use crate::data::icons::IconAtlas;
-use crate::data::textures::{TextureAtlas, TSZ};
+use crate::data::textures::{TextureAtlas, GL_TSZ};
 use crate::engine::vk_ui::{UiTex, UiVert, VkUi};
 use crate::engine::Font;
 use crate::gfx::models::{BoxInstance, SunInfo};
@@ -21,22 +21,24 @@ use crate::gfx::vk_arena::{ArenaAlloc, ArenaKind, GpuArena, PendingCopy};
 use crate::gfx::vk_ctx::{GpuBuffer, GpuImage, Swapchain, VkContext};
 use crate::world::lod::{LodMesh, LodVert, LOD_FOG_FAR};
 use crate::world::mesher::{ChunkVert, MeshData, SectionMesh};
-use crate::world::{CS, NCX, NCZ, WX, WY, WZ};
+use crate::world::{sec_key, CS, MAP_TEX, NCY, WY};
 use ash::vk;
 use glam::{Mat4, Vec3, Vec4};
 use std::collections::HashMap;
 use std::sync::Arc;
 use winit::window::Window;
 
-const SHADOW_SZ: u32 = 1024;
+const SHADOW_SZ: u32 = 2048;
+const SHADOW_FAR_SZ: u32 = 1024;
 const MAX_FRAMES: usize = 2;
-const VERT_ARENA_SIZE: u64 = 128 * 1024 * 1024;  // 128 MB (~8.3M ChunkVerts)
-const IDX16_ARENA_SIZE: u64 = 64 * 1024 * 1024;  // 64 MB (~33M u16 indices)
-const IDX32_ARENA_SIZE: u64 = 16 * 1024 * 1024;  // 16 MB Fallback
+const VERT_ARENA_SIZE: u64 = 384 * 1024 * 1024;  // 384 MB (~25M ChunkVerts)
+const IDX16_ARENA_SIZE: u64 = 128 * 1024 * 1024; // 128 MB (~67M u16 indices)
+const IDX32_ARENA_SIZE: u64 = 32 * 1024 * 1024;  // 32 MB Fallback
 const STAGING_SIZE: u64 = 24 * 1024 * 1024;      // 24 MB pro Frame-in-Flight
 
 const SPV_TERRAIN_VS: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/terrain.vert.spv"));
 const SPV_TERRAIN_FS: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/terrain.frag.spv"));
+const SPV_WATER_FS: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/water.frag.spv"));
 const SPV_LOD_VS: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/lod.vert.spv"));
 const SPV_LOD_FS: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/lod.frag.spv"));
 const SPV_DEPTH_VS: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/depth.vert.spv"));
@@ -48,6 +50,7 @@ const SPV_BOX_FS: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/box.frag.spv
 const SPV_SPRITE_VS: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/sprite.vert.spv"));
 const SPV_SPRITE_FS: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/sprite.frag.spv"));
 const SPV_FS_QUAD_VS: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/fs_quad.vert.spv"));
+const SPV_VOLUMETRIC_FS: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/volumetric.frag.spv"));
 const SPV_BLOOM_BRIGHT_FS: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/bloom_bright.frag.spv"));
 const SPV_BLOOM_BLUR_FS: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/bloom_blur.frag.spv"));
 const SPV_COMPOSITE_FS: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/composite.frag.spv"));
@@ -91,7 +94,10 @@ impl Default for SceneParams {
 #[derive(Clone, Copy)]
 struct FrameUbo {
     view_proj: [[f32; 4]; 4],
+    inv_view_proj: [[f32; 4]; 4],
+    prev_view_proj: [[f32; 4]; 4],
     shadow_m: [[f32; 4]; 4],
+    shadow_m_far: [[f32; 4]; 4],
     cam_pos: [f32; 4],
     sky_col: [f32; 4],
     amb: [f32; 4],
@@ -99,7 +105,7 @@ struct FrameUbo {
     fog_col: [f32; 4],
     sun_dir: [f32; 4],
     params0: [f32; 4], // time, fogFar, under, flash
-    params1: [f32; 4], // shadowOn, nearFade, 0, 0
+    params1: [f32; 4], // shadowOn, nearFade, volValid, frameIdx
 }
 
 #[repr(C)]
@@ -159,9 +165,9 @@ impl GpuMesh {
 }
 
 pub struct GpuSection {
-    pub cx: usize,
-    pub cy: usize,
-    pub cz: usize,
+    pub cx: i32,
+    pub cy: i32,
+    pub cz: i32,
     pub op: Option<GpuMesh>,
     pub cut: Option<GpuMesh>,
     pub wat: Option<GpuMesh>,
@@ -246,6 +252,12 @@ struct OffscreenSet {
     hdr_col: GpuImage,
     hdr_depth: GpuImage,
     hdr_fb: vk::Framebuffer,
+    hdr_water_fb: vk::Framebuffer,
+    water_bg_col: GpuImage,
+    water_bg_depth: GpuImage,
+    vol_img: [GpuImage; 2],
+    vol_fb: [vk::Framebuffer; 2],
+    vol_prev_depth: GpuImage,
     bloom_img: [GpuImage; 2],
     bloom_fb: [vk::Framebuffer; 2],
     w: u32,
@@ -255,9 +267,15 @@ struct OffscreenSet {
 impl OffscreenSet {
     unsafe fn destroy(&self, dev: &ash::Device) {
         dev.destroy_framebuffer(self.hdr_fb, None);
+        dev.destroy_framebuffer(self.hdr_water_fb, None);
         self.hdr_col.destroy(dev);
         self.hdr_depth.destroy(dev);
+        self.water_bg_col.destroy(dev);
+        self.water_bg_depth.destroy(dev);
+        self.vol_prev_depth.destroy(dev);
         for i in 0..2 {
+            dev.destroy_framebuffer(self.vol_fb[i], None);
+            self.vol_img[i].destroy(dev);
             dev.destroy_framebuffer(self.bloom_fb[i], None);
             self.bloom_img[i].destroy(dev);
         }
@@ -273,10 +291,13 @@ pub struct VkRenderer {
     // Render Passes
     shadow_rp: vk::RenderPass,
     hdr_rp: vk::RenderPass,
+    hdr_water_rp: vk::RenderPass,
+    vol_rp: vk::RenderPass,
     bloom_rp: vk::RenderPass,
     present_rp: vk::RenderPass,
     // Feste Geometrie & Texturen
     atlas_tex: GpuImage,
+    normal_tex: GpuImage,
     atlas_sampler: vk::Sampler,
     icon_tex: GpuImage,
     map_tex: GpuImage,
@@ -285,6 +306,8 @@ pub struct VkRenderer {
     linear_sampler: vk::Sampler,
     shadow_img: GpuImage,
     shadow_fb: vk::Framebuffer,
+    shadow_img_far: GpuImage,
+    shadow_fb_far: vk::Framebuffer,
     sky_vbo: GpuBuffer,
     box_vbo: GpuBuffer,
     sprite_vbo: GpuBuffer,
@@ -292,17 +315,21 @@ pub struct VkRenderer {
     // Descriptors
     desc_pool: vk::DescriptorPool,
     terrain_dsl: vk::DescriptorSetLayout,
+    water_dsl: vk::DescriptorSetLayout,
+    vol_dsl: vk::DescriptorSetLayout,
     depth_dsl: vk::DescriptorSetLayout,
     box_dsl: vk::DescriptorSetLayout,
     single_tex_dsl: vk::DescriptorSetLayout,
     comp_dsl: vk::DescriptorSetLayout,
     terrain_sets: [vk::DescriptorSet; MAX_FRAMES],
+    water_sets: [vk::DescriptorSet; MAX_FRAMES],
+    vol_sets: [vk::DescriptorSet; MAX_FRAMES],
     box_sets: [vk::DescriptorSet; MAX_FRAMES],
     depth_set: vk::DescriptorSet,
     sprite_set: vk::DescriptorSet,
     bright_set: vk::DescriptorSet,
     blur_sets: [vk::DescriptorSet; 2],
-    comp_set: vk::DescriptorSet,
+    comp_sets: [vk::DescriptorSet; MAX_FRAMES],
     ui_sets: [vk::DescriptorSet; 3], // Font, Icon, Map
     // Pipelines
     depth_pipe: PipelinePack,
@@ -314,6 +341,7 @@ pub struct VkRenderer {
     box_op_pipe: PipelinePack,
     box_tr_pipe: PipelinePack,
     sprite_pipe: PipelinePack,
+    vol_pipe: PipelinePack,
     bright_pipe: PipelinePack,
     blur_pipe: PipelinePack,
     comp_pipe: PipelinePack,
@@ -334,10 +362,12 @@ pub struct VkRenderer {
     lod_vbo: Option<GpuBuffer>,
     lod_ibo: Option<GpuBuffer>,
     lod_idx_count: u32,
+    lod_opaque_idx_count: u32,
     pub lod_cells: usize,
     pub lod_enabled: bool,
     // Chunks
-    pub sections: HashMap<usize, GpuSection>,
+    pub sections: HashMap<(i32, i32, i32), GpuSection>,
+    pub render_hole: Option<[i32; 4]>,
     pub spiral: Vec<(i32, i32, i32)>,
     pub cloud_cells: Vec<[f32; 2]>,
     // Zustand
@@ -350,8 +380,15 @@ pub struct VkRenderer {
     ft_ema: f32,
     ft_n: u32,
     shadow_frame: u32,
+    shadow_frame_far: u32,
     last_shadow_pos: Option<Vec3>,
+    last_shadow_pos_far: Option<Vec3>,
     shadow_m: Mat4,
+    shadow_m_far: Mat4,
+    prev_vp: Mat4,
+    prev_cam_pos: Vec3,
+    vol_valid: bool,
+    vol_frame: u32,
     shadow_strength: f32,
     zen: Vec3,
     hor: Vec3,
@@ -382,6 +419,8 @@ impl VkRenderer {
 
         let shadow_rp = create_depth_render_pass(dev, ctx.depth_format);
         let hdr_rp = create_hdr_render_pass(dev, ctx.depth_format);
+        let hdr_water_rp = create_hdr_water_render_pass(dev, ctx.depth_format);
+        let vol_rp = create_color_render_pass(dev, vk::Format::R16G16B16A16_SFLOAT, vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL, vk::AttachmentLoadOp::DONT_CARE);
         let bloom_rp = create_color_render_pass(dev, vk::Format::R16G16B16A16_SFLOAT, vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL, vk::AttachmentLoadOp::DONT_CARE);
         let present_rp = create_color_render_pass(dev, swapchain.format, vk::ImageLayout::PRESENT_SRC_KHR, vk::AttachmentLoadOp::DONT_CARE);
 
@@ -390,23 +429,30 @@ impl VkRenderer {
 
         // Texturen & Sampler
         let atlas_tex = ctx.upload_image_2d_array_mipmapped(
-            TSZ as u32,
-            TSZ as u32,
+            GL_TSZ as u32,
+            GL_TSZ as u32,
             atlas.textures.len() as u32,
             vk::Format::R8G8B8A8_SRGB,
             &atlas.gl_data,
         );
-        let max_mip = (TSZ as f32).log2().floor();
+        let normal_tex = ctx.upload_image_2d_array_mipmapped(
+            GL_TSZ as u32,
+            GL_TSZ as u32,
+            atlas.textures.len() as u32,
+            vk::Format::R8G8B8A8_UNORM,
+            &atlas.normal_data,
+        );
+        let max_mip = (GL_TSZ as f32).log2().floor();
         let atlas_sampler = ctx.create_sampler(
             vk::Filter::NEAREST,
-            vk::Filter::NEAREST,
+            vk::Filter::LINEAR,
             vk::SamplerMipmapMode::LINEAR,
             vk::SamplerAddressMode::REPEAT,
             max_mip,
         );
         let icon_tex = ctx.upload_image_2d(icons.w as u32, icons.h as u32, vk::Format::R8G8B8A8_UNORM, &icons.rgba);
-        let map_init = vec![26u8; WX * WZ * 4];
-        let map_tex = ctx.upload_image_2d(WX as u32, WZ as u32, vk::Format::R8G8B8A8_UNORM, &map_init);
+        let map_init = vec![26u8; MAP_TEX * MAP_TEX * 4];
+        let map_tex = ctx.upload_image_2d(MAP_TEX as u32, MAP_TEX as u32, vk::Format::R8G8B8A8_UNORM, &map_init);
         let font_tex = ctx.upload_image_2d(font.atlas_w as u32, font.atlas_h as u32, vk::Format::R8G8B8A8_UNORM, &font.atlas_rgba);
         let nearest_sampler = ctx.create_sampler(
             vk::Filter::NEAREST,
@@ -433,9 +479,26 @@ impl VkRenderer {
             vk::ImageAspectFlags::DEPTH,
             vk::ImageViewType::TYPE_2D,
         );
+        let shadow_img_far = ctx.create_image(
+            SHADOW_FAR_SZ,
+            SHADOW_FAR_SZ,
+            1,
+            1,
+            ctx.depth_format,
+            vk::ImageUsageFlags::DEPTH_STENCIL_ATTACHMENT | vk::ImageUsageFlags::SAMPLED,
+            vk::ImageAspectFlags::DEPTH,
+            vk::ImageViewType::TYPE_2D,
+        );
         ctx.immediate_submit(|dev, cmd| unsafe {
             vk_ctx::barrier_image(
                 dev, cmd, shadow_img.img,
+                vk::ImageLayout::UNDEFINED,
+                vk::ImageLayout::DEPTH_STENCIL_READ_ONLY_OPTIMAL,
+                vk::ImageAspectFlags::DEPTH,
+                0, 1, 0, 1,
+            );
+            vk_ctx::barrier_image(
+                dev, cmd, shadow_img_far.img,
                 vk::ImageLayout::UNDEFINED,
                 vk::ImageLayout::DEPTH_STENCIL_READ_ONLY_OPTIMAL,
                 vk::ImageAspectFlags::DEPTH,
@@ -451,8 +514,17 @@ impl VkRenderer {
                 .layers(1);
             dev.create_framebuffer(&info, None).unwrap()
         };
+        let shadow_fb_far = unsafe {
+            let info = vk::FramebufferCreateInfo::default()
+                .render_pass(shadow_rp)
+                .attachments(std::slice::from_ref(&shadow_img_far.view))
+                .width(SHADOW_FAR_SZ)
+                .height(SHADOW_FAR_SZ)
+                .layers(1);
+            dev.create_framebuffer(&info, None).unwrap()
+        };
 
-        let offscreen = create_offscreen(&ctx, hdr_rp, bloom_rp, w, h);
+        let offscreen = create_offscreen(&ctx, hdr_rp, hdr_water_rp, vol_rp, bloom_rp, w, h);
 
         // Statische Geometrien
         let sky_verts: Vec<f32> = CUBE_VERTS.iter().flat_map(|v| [v[0], v[1], v[2]]).collect();
@@ -469,6 +541,24 @@ impl VkRenderer {
             (0, vk::DescriptorType::COMBINED_IMAGE_SAMPLER, vk::ShaderStageFlags::FRAGMENT),
             (1, vk::DescriptorType::COMBINED_IMAGE_SAMPLER, vk::ShaderStageFlags::FRAGMENT),
             (2, vk::DescriptorType::UNIFORM_BUFFER, vk::ShaderStageFlags::VERTEX | vk::ShaderStageFlags::FRAGMENT),
+            (3, vk::DescriptorType::COMBINED_IMAGE_SAMPLER, vk::ShaderStageFlags::FRAGMENT),
+            (4, vk::DescriptorType::COMBINED_IMAGE_SAMPLER, vk::ShaderStageFlags::FRAGMENT),
+        ]);
+        let water_dsl = create_dsl(dev, &[
+            (0, vk::DescriptorType::COMBINED_IMAGE_SAMPLER, vk::ShaderStageFlags::FRAGMENT),
+            (1, vk::DescriptorType::COMBINED_IMAGE_SAMPLER, vk::ShaderStageFlags::FRAGMENT),
+            (2, vk::DescriptorType::UNIFORM_BUFFER, vk::ShaderStageFlags::VERTEX | vk::ShaderStageFlags::FRAGMENT),
+            (3, vk::DescriptorType::COMBINED_IMAGE_SAMPLER, vk::ShaderStageFlags::FRAGMENT),
+            (4, vk::DescriptorType::COMBINED_IMAGE_SAMPLER, vk::ShaderStageFlags::FRAGMENT),
+            (5, vk::DescriptorType::COMBINED_IMAGE_SAMPLER, vk::ShaderStageFlags::FRAGMENT),
+        ]);
+        let vol_dsl = create_dsl(dev, &[
+            (0, vk::DescriptorType::COMBINED_IMAGE_SAMPLER, vk::ShaderStageFlags::FRAGMENT),
+            (1, vk::DescriptorType::COMBINED_IMAGE_SAMPLER, vk::ShaderStageFlags::FRAGMENT),
+            (2, vk::DescriptorType::COMBINED_IMAGE_SAMPLER, vk::ShaderStageFlags::FRAGMENT),
+            (3, vk::DescriptorType::COMBINED_IMAGE_SAMPLER, vk::ShaderStageFlags::FRAGMENT),
+            (4, vk::DescriptorType::COMBINED_IMAGE_SAMPLER, vk::ShaderStageFlags::FRAGMENT),
+            (5, vk::DescriptorType::UNIFORM_BUFFER, vk::ShaderStageFlags::FRAGMENT),
         ]);
         let depth_dsl = create_dsl(dev, &[
             (0, vk::DescriptorType::COMBINED_IMAGE_SAMPLER, vk::ShaderStageFlags::FRAGMENT),
@@ -482,27 +572,32 @@ impl VkRenderer {
         let comp_dsl = create_dsl(dev, &[
             (0, vk::DescriptorType::COMBINED_IMAGE_SAMPLER, vk::ShaderStageFlags::FRAGMENT),
             (1, vk::DescriptorType::COMBINED_IMAGE_SAMPLER, vk::ShaderStageFlags::FRAGMENT),
+            (2, vk::DescriptorType::COMBINED_IMAGE_SAMPLER, vk::ShaderStageFlags::FRAGMENT),
+            (3, vk::DescriptorType::COMBINED_IMAGE_SAMPLER, vk::ShaderStageFlags::FRAGMENT),
+            (4, vk::DescriptorType::UNIFORM_BUFFER, vk::ShaderStageFlags::FRAGMENT),
         ]);
 
         // Descriptor Pool
         let pool_sizes = [
-            vk::DescriptorPoolSize { ty: vk::DescriptorType::COMBINED_IMAGE_SAMPLER, descriptor_count: 24 },
-            vk::DescriptorPoolSize { ty: vk::DescriptorType::UNIFORM_BUFFER, descriptor_count: 8 },
+            vk::DescriptorPoolSize { ty: vk::DescriptorType::COMBINED_IMAGE_SAMPLER, descriptor_count: 64 },
+            vk::DescriptorPoolSize { ty: vk::DescriptorType::UNIFORM_BUFFER, descriptor_count: 16 },
         ];
         let desc_pool = unsafe {
             let info = vk::DescriptorPoolCreateInfo::default()
-                .max_sets(20)
+                .max_sets(32)
                 .pool_sizes(&pool_sizes);
             dev.create_descriptor_pool(&info, None).unwrap()
         };
 
         let terrain_sets = [alloc_set(dev, desc_pool, terrain_dsl), alloc_set(dev, desc_pool, terrain_dsl)];
+        let water_sets = [alloc_set(dev, desc_pool, water_dsl), alloc_set(dev, desc_pool, water_dsl)];
+        let vol_sets = [alloc_set(dev, desc_pool, vol_dsl), alloc_set(dev, desc_pool, vol_dsl)];
         let box_sets = [alloc_set(dev, desc_pool, box_dsl), alloc_set(dev, desc_pool, box_dsl)];
         let depth_set = alloc_set(dev, desc_pool, depth_dsl);
         let sprite_set = alloc_set(dev, desc_pool, single_tex_dsl);
         let bright_set = alloc_set(dev, desc_pool, single_tex_dsl);
         let blur_sets = [alloc_set(dev, desc_pool, single_tex_dsl), alloc_set(dev, desc_pool, single_tex_dsl)];
-        let comp_set = alloc_set(dev, desc_pool, comp_dsl);
+        let comp_sets = [alloc_set(dev, desc_pool, comp_dsl), alloc_set(dev, desc_pool, comp_dsl)];
         let ui_sets = [
             alloc_set(dev, desc_pool, single_tex_dsl),
             alloc_set(dev, desc_pool, single_tex_dsl),
@@ -520,14 +615,27 @@ impl VkRenderer {
             write_img_desc(dev, terrain_sets[i], 0, atlas_tex.view, atlas_sampler);
             write_img_desc_layout(dev, terrain_sets[i], 1, shadow_img.view, nearest_sampler, vk::ImageLayout::DEPTH_STENCIL_READ_ONLY_OPTIMAL);
             write_ubo_desc(dev, terrain_sets[i], 2, frames[i].ubo.buf, std::mem::size_of::<FrameUbo>() as u64);
+            write_img_desc(dev, terrain_sets[i], 3, normal_tex.view, atlas_sampler);
+            write_img_desc_layout(dev, terrain_sets[i], 4, shadow_img_far.view, nearest_sampler, vk::ImageLayout::DEPTH_STENCIL_READ_ONLY_OPTIMAL);
+
+            write_img_desc(dev, water_sets[i], 0, atlas_tex.view, atlas_sampler);
+            write_img_desc_layout(dev, water_sets[i], 1, shadow_img.view, nearest_sampler, vk::ImageLayout::DEPTH_STENCIL_READ_ONLY_OPTIMAL);
+            write_ubo_desc(dev, water_sets[i], 2, frames[i].ubo.buf, std::mem::size_of::<FrameUbo>() as u64);
+            write_img_desc_layout(dev, water_sets[i], 5, shadow_img_far.view, nearest_sampler, vk::ImageLayout::DEPTH_STENCIL_READ_ONLY_OPTIMAL);
+
+            write_img_desc_layout(dev, vol_sets[i], 1, shadow_img.view, nearest_sampler, vk::ImageLayout::DEPTH_STENCIL_READ_ONLY_OPTIMAL);
+            write_img_desc_layout(dev, vol_sets[i], 2, shadow_img_far.view, nearest_sampler, vk::ImageLayout::DEPTH_STENCIL_READ_ONLY_OPTIMAL);
+            write_ubo_desc(dev, vol_sets[i], 5, frames[i].ubo.buf, std::mem::size_of::<FrameUbo>() as u64);
+
             write_ubo_desc(dev, box_sets[i], 0, frames[i].ubo.buf, std::mem::size_of::<FrameUbo>() as u64);
+            write_ubo_desc(dev, comp_sets[i], 4, frames[i].ubo.buf, std::mem::size_of::<FrameUbo>() as u64);
         }
         write_img_desc(dev, depth_set, 0, atlas_tex.view, atlas_sampler);
         write_img_desc(dev, sprite_set, 0, icon_tex.view, nearest_sampler);
         write_img_desc(dev, ui_sets[0], 0, font_tex.view, nearest_sampler);
         write_img_desc(dev, ui_sets[1], 0, icon_tex.view, nearest_sampler);
         write_img_desc(dev, ui_sets[2], 0, map_tex.view, nearest_sampler);
-        update_offscreen_descs(dev, &offscreen, linear_sampler, bright_set, blur_sets, comp_set);
+        update_offscreen_descs(dev, &offscreen, linear_sampler, nearest_sampler, water_sets, vol_sets, bright_set, blur_sets, comp_sets);
 
         // Pipelines erstellen
         let chunk_bindings = [vk::VertexInputBindingDescription {
@@ -564,11 +672,11 @@ impl VkRenderer {
             vk::CullModeFlags::NONE, true, true, vk::CompareOp::LESS_OR_EQUAL, false, false, false,
         );
         let terrain_wat_pipe = build_pipeline(
-            &ctx, hdr_rp, SPV_TERRAIN_VS, SPV_TERRAIN_FS,
-            &[terrain_dsl],
+            &ctx, hdr_water_rp, SPV_TERRAIN_VS, SPV_WATER_FS,
+            &[water_dsl],
             Some((vk::ShaderStageFlags::VERTEX | vk::ShaderStageFlags::FRAGMENT, std::mem::size_of::<TerrainPC>() as u32)),
             &chunk_bindings, &chunk_attrs,
-            vk::CullModeFlags::NONE, true, false, vk::CompareOp::LESS_OR_EQUAL, true, false, false,
+            vk::CullModeFlags::NONE, true, false, vk::CompareOp::LESS_OR_EQUAL, false, false, false,
         );
 
         let lod_bindings = [vk::VertexInputBindingDescription {
@@ -579,19 +687,21 @@ impl VkRenderer {
         let lod_attrs = [
             vk::VertexInputAttributeDescription { location: 0, binding: 0, format: vk::Format::R32G32B32_SFLOAT, offset: 0 },
             vk::VertexInputAttributeDescription { location: 1, binding: 0, format: vk::Format::R8G8B8A8_UNORM, offset: 12 },
+            vk::VertexInputAttributeDescription { location: 2, binding: 0, format: vk::Format::R8_UINT, offset: 16 },
+            vk::VertexInputAttributeDescription { location: 3, binding: 0, format: vk::Format::R8_UINT, offset: 17 },
         ];
         let lod_pipe = build_pipeline(
             &ctx, hdr_rp, SPV_LOD_VS, SPV_LOD_FS,
-            &[box_dsl], None,
+            &[terrain_dsl], None,
             &lod_bindings, &lod_attrs,
-            vk::CullModeFlags::BACK, true, true, vk::CompareOp::LESS_OR_EQUAL, false, false, false,
+            vk::CullModeFlags::NONE, true, true, vk::CompareOp::LESS_OR_EQUAL, true, false, false,
         );
 
         let sky_bindings = [vk::VertexInputBindingDescription { binding: 0, stride: 12, input_rate: vk::VertexInputRate::VERTEX }];
         let sky_attrs = [vk::VertexInputAttributeDescription { location: 0, binding: 0, format: vk::Format::R32G32B32_SFLOAT, offset: 0 }];
         let sky_pipe = build_pipeline(
             &ctx, hdr_rp, SPV_SKY_VS, SPV_SKY_FS,
-            &[],
+            &[box_dsl],
             Some((vk::ShaderStageFlags::VERTEX | vk::ShaderStageFlags::FRAGMENT, std::mem::size_of::<SkyPC>() as u32)),
             &sky_bindings, &sky_attrs,
             vk::CullModeFlags::NONE, true, false, vk::CompareOp::LESS_OR_EQUAL, false, false, false,
@@ -618,7 +728,7 @@ impl VkRenderer {
             vk::CullModeFlags::BACK, true, true, vk::CompareOp::LESS_OR_EQUAL, false, false, false,
         );
         let box_tr_pipe = build_pipeline(
-            &ctx, hdr_rp, SPV_BOX_VS, SPV_BOX_FS,
+            &ctx, hdr_water_rp, SPV_BOX_VS, SPV_BOX_FS,
             &[box_dsl], None,
             &box_bindings, &box_attrs,
             vk::CullModeFlags::BACK, true, false, vk::CompareOp::LESS_OR_EQUAL, true, false, false,
@@ -642,6 +752,12 @@ impl VkRenderer {
             vk::CullModeFlags::NONE, true, false, vk::CompareOp::LESS_OR_EQUAL, true, false, false,
         );
 
+        let vol_pipe = build_pipeline(
+            &ctx, vol_rp, SPV_FS_QUAD_VS, SPV_VOLUMETRIC_FS,
+            &[vol_dsl], None,
+            &[], &[],
+            vk::CullModeFlags::NONE, false, false, vk::CompareOp::ALWAYS, false, false, false,
+        );
         let bright_pipe = build_pipeline(
             &ctx, bloom_rp, SPV_FS_QUAD_VS, SPV_BLOOM_BRIGHT_FS,
             &[single_tex_dsl],
@@ -659,7 +775,7 @@ impl VkRenderer {
         let comp_pipe = build_pipeline(
             &ctx, present_rp, SPV_FS_QUAD_VS, SPV_COMPOSITE_FS,
             &[comp_dsl],
-            Some((vk::ShaderStageFlags::FRAGMENT, 16)),
+            Some((vk::ShaderStageFlags::FRAGMENT, 48)),
             &[], &[],
             vk::CullModeFlags::NONE, false, false, vk::CompareOp::ALWAYS, false, false, false,
         );
@@ -710,9 +826,12 @@ impl VkRenderer {
             swapchain_dirty: false,
             shadow_rp,
             hdr_rp,
+            hdr_water_rp,
+            vol_rp,
             bloom_rp,
             present_rp,
             atlas_tex,
+            normal_tex,
             atlas_sampler,
             icon_tex,
             map_tex,
@@ -721,23 +840,29 @@ impl VkRenderer {
             linear_sampler,
             shadow_img,
             shadow_fb,
+            shadow_img_far,
+            shadow_fb_far,
             sky_vbo,
             box_vbo,
             sprite_vbo,
             offscreen,
             desc_pool,
             terrain_dsl,
+            water_dsl,
+            vol_dsl,
             depth_dsl,
             box_dsl,
             single_tex_dsl,
             comp_dsl,
             terrain_sets,
+            water_sets,
+            vol_sets,
             box_sets,
             depth_set,
             sprite_set,
             bright_set,
             blur_sets,
-            comp_set,
+            comp_sets,
             ui_sets,
             depth_pipe,
             sky_pipe,
@@ -748,6 +873,7 @@ impl VkRenderer {
             box_op_pipe,
             box_tr_pipe,
             sprite_pipe,
+            vol_pipe,
             bright_pipe,
             blur_pipe,
             comp_pipe,
@@ -765,22 +891,31 @@ impl VkRenderer {
             lod_vbo: None,
             lod_ibo: None,
             lod_idx_count: 0,
+            lod_opaque_idx_count: 0,
             lod_cells: 0,
             lod_enabled: true,
             sections: HashMap::with_capacity(1024),
+            render_hole: None,
             spiral: Vec::new(),
             cloud_cells,
             time: 0.0,
             rd: 96.0,
             bloom_enabled: true,
-            shadows_enabled: false,
+            shadows_enabled: true,
             near_fade: false,
             dyn_scale: 1.0,
             ft_ema: 16.0,
             ft_n: 0,
             shadow_frame: 0,
+            shadow_frame_far: 0,
             last_shadow_pos: None,
+            last_shadow_pos_far: None,
             shadow_m: Mat4::IDENTITY,
+            shadow_m_far: Mat4::IDENTITY,
+            prev_vp: Mat4::IDENTITY,
+            prev_cam_pos: Vec3::ZERO,
+            vol_valid: false,
+            vol_frame: 0,
             shadow_strength: 0.0,
             zen: Vec3::new(0.22, 0.48, 0.92),
             hor: Vec3::new(0.72, 0.84, 0.96),
@@ -839,14 +974,18 @@ impl VkRenderer {
         unsafe {
             let _ = self.ctx.device.device_wait_idle();
             self.offscreen.destroy(&self.ctx.device);
-            self.offscreen = create_offscreen(&self.ctx, self.hdr_rp, self.bloom_rp, self.target_fbo_w, self.target_fbo_h);
+            self.offscreen = create_offscreen(&self.ctx, self.hdr_rp, self.hdr_water_rp, self.vol_rp, self.bloom_rp, self.target_fbo_w, self.target_fbo_h);
+            self.vol_valid = false;
             update_offscreen_descs(
                 &self.ctx.device,
                 &self.offscreen,
                 self.linear_sampler,
+                self.nearest_sampler,
+                self.water_sets,
+                self.vol_sets,
                 self.bright_set,
                 self.blur_sets,
-                self.comp_set,
+                self.comp_sets,
             );
         }
     }
@@ -858,9 +997,7 @@ impl VkRenderer {
         for dz in -rc..=rc {
             for dx in -rc..=rc {
                 let d2 = dx * dx + dz * dz;
-                if d2 <= rc * rc {
-                    self.spiral.push((dx, dz, d2));
-                }
+                self.spiral.push((dx, dz, d2));
             }
         }
         self.spiral.sort_by_key(|a| a.2);
@@ -881,8 +1018,8 @@ impl VkRenderer {
         }
         let mut ns = self.dyn_scale;
         if self.ft_ema > 21.0 {
-            ns = (self.dyn_scale - 0.1).max(0.5);
-        } else if self.ft_ema < 13.5 && self.dyn_scale < 1.0 {
+            ns = (self.dyn_scale - 0.05).max(0.75);
+        } else if self.ft_ema < 14.5 && self.dyn_scale < 1.0 {
             ns = (self.dyn_scale + 0.05).min(1.0);
         }
         if (ns - self.dyn_scale).abs() > 0.001 {
@@ -900,8 +1037,9 @@ impl VkRenderer {
         if let Some(old) = self.lod_ibo.take() {
             self.retire.push((self.epoch, old));
         }
-        if mesh.indices.is_empty() {
+        if mesh.indices.is_empty() || mesh.verts.is_empty() {
             self.lod_idx_count = 0;
+            self.lod_opaque_idx_count = 0;
             self.lod_cells = 0;
             return;
         }
@@ -910,6 +1048,7 @@ impl VkRenderer {
         self.lod_vbo = Some(vbo);
         self.lod_ibo = Some(ibo);
         self.lod_idx_count = mesh.indices.len() as u32;
+        self.lod_opaque_idx_count = mesh.opaque_idx_count.min(self.lod_idx_count);
         self.lod_cells = mesh.cell_count;
     }
 
@@ -1021,7 +1160,7 @@ impl VkRenderer {
         })
     }
 
-    pub fn upload_section(&mut self, key: usize, mesh: &SectionMesh) -> bool {
+    pub fn upload_section(&mut self, key: (i32, i32, i32), mesh: &SectionMesh) -> bool {
         self.ensure_frame_ready();
         // Vorab prüfen, ob alle Teil-Meshes im Staging-Ring dieses Frames Platz finden
         let est = [&mesh.op, &mesh.cut, &mesh.wat]
@@ -1070,11 +1209,11 @@ impl VkRenderer {
     pub fn gc_far_sections(&mut self, px: f32, pz: f32) {
         let pcx = (px / CS as f32).floor() as i32;
         let pcz = (pz / CS as f32).floor() as i32;
-        let rc = (self.rd / CS as f32).ceil() as i32 + 2;
-        let remove: Vec<usize> = self
+        let rc = (self.rd / CS as f32).ceil() as i32 + 3;
+        let remove: Vec<(i32, i32, i32)> = self
             .sections
             .iter()
-            .filter(|(_, s)| (s.cx as i32 - pcx).abs() > rc || (s.cz as i32 - pcz).abs() > rc)
+            .filter(|(_, s)| (s.cx - pcx).abs() > rc || (s.cz - pcz).abs() > rc)
             .map(|(k, _)| *k)
             .collect();
         for k in remove {
@@ -1084,25 +1223,63 @@ impl VkRenderer {
         }
     }
 
-    pub fn pending_near(&self, px: f32, pz: f32) -> f32 {
+    pub fn hole_for(&self, px: f32, pz: f32) -> [i32; 4] {
         let pcx = (px / CS as f32).floor() as i32;
         let pcz = (pz / CS as f32).floor() as i32;
+        let rc = (self.rd / CS as f32).ceil() as i32 + 1;
+        [
+            (pcx - rc) * CS as i32,
+            (pcz - rc) * CS as i32,
+            (pcx + rc + 1) * CS as i32,
+            (pcz + rc + 1) * CS as i32,
+        ]
+    }
+
+    pub fn hole_progress(&self, hole: [i32; 4]) -> f32 {
+        let cs = CS as i32;
+        let cx0 = hole[0].div_euclid(cs);
+        let cz0 = hole[1].div_euclid(cs);
+        let cx1 = hole[2].div_euclid(cs);
+        let cz1 = hole[3].div_euclid(cs);
         let mut loaded = 0usize;
         let mut total = 0usize;
-        for &(dx, dz, d2) in &self.spiral {
-            if d2 > 9 { break; }
-            let cx = pcx + dx;
-            let cz = pcz + dz;
-            if cx < 0 || cz < 0 || cx >= NCX as i32 || cz >= NCZ as i32 { continue; }
-            for cy in [2usize, 3usize] {
-                total += 1;
-                let k = crate::world::sec_key(cx as usize, cy, cz as usize);
-                if self.sections.contains_key(&k) {
-                    loaded += 1;
+        for cz in cz0..cz1 {
+            for cx in cx0..cx1 {
+                for cy in 0..NCY as i32 {
+                    total += 1;
+                    if self.sections.contains_key(&sec_key(cx, cy, cz)) {
+                        loaded += 1;
+                    }
                 }
             }
         }
         if total == 0 { 1.0 } else { loaded as f32 / total as f32 }
+    }
+
+    pub fn hole_ready(&self, hole: [i32; 4]) -> bool {
+        let cs = CS as i32;
+        let cx0 = hole[0].div_euclid(cs);
+        let cz0 = hole[1].div_euclid(cs);
+        let cx1 = hole[2].div_euclid(cs);
+        let cz1 = hole[3].div_euclid(cs);
+        for cz in cz0..cz1 {
+            for cx in cx0..cx1 {
+                for cy in 0..NCY as i32 {
+                    if !self.sections.contains_key(&sec_key(cx, cy, cz)) {
+                        return false;
+                    }
+                }
+            }
+        }
+        true
+    }
+
+    pub fn pending_near(&self, px: f32, pz: f32) -> f32 {
+        let hole = self.hole_for(px, pz);
+        if self.render_hole != Some(hole) {
+            return 0.0;
+        }
+        self.hole_progress(hole)
     }
 
     pub fn set_time(&mut self, t: f32, weather_dark: f32) -> (f32, Vec3) {
@@ -1111,38 +1288,32 @@ impl VkRenderer {
         let day = (sd.y * 3.0 + 0.25).clamp(0.0, 1.0);
         let dusk = if sd.y > -0.3 { (1.0 - sd.y.abs() * 4.0).clamp(0.0, 1.0) } else { 0.0 };
         let wd = 1.0 - weather_dark * 0.55;
-        let mut zen = Vec3::new(0.02, 0.03, 0.09).lerp(Vec3::new(0.22, 0.48, 0.92), day);
-        let mut hor = Vec3::new(0.05, 0.06, 0.14)
-            .lerp(Vec3::new(0.72, 0.84, 0.96), day)
-            .lerp(Vec3::new(1.0, 0.55, 0.3), dusk * 0.7);
-        let grey = Vec3::new(0.45, 0.48, 0.52) * (0.2 + day * 0.8);
+        // Etwas düsterere, feuchte nordische Taiga-Lichtstimmung
+        let mut zen = Vec3::new(0.015, 0.025, 0.065).lerp(Vec3::new(0.14, 0.30, 0.58), day);
+        let mut hor = Vec3::new(0.04, 0.055, 0.11)
+            .lerp(Vec3::new(0.52, 0.64, 0.74), day)
+            .lerp(Vec3::new(0.95, 0.56, 0.32), dusk * 0.68);
+        let grey = Vec3::new(0.34, 0.39, 0.44) * (0.2 + day * 0.8);
         zen = zen.lerp(grey, weather_dark * 0.8);
         hor = hor.lerp(grey, weather_dark * 0.8);
-        let sk = Vec3::new(0.1, 0.12, 0.24)
-            .lerp(Vec3::new(1.06, 1.0, 0.92), day)
-            .lerp(Vec3::new(1.1, 0.7, 0.5), dusk * 0.5)
+        let sk = Vec3::new(0.08, 0.10, 0.20)
+            .lerp(Vec3::new(0.90, 0.90, 0.88), day)
+            .lerp(Vec3::new(1.08, 0.72, 0.50), dusk * 0.52)
             * wd;
         self.zen = zen;
         self.hor = hor;
         self.sky_col = sk;
-        self.amb_col = Vec3::new(0.055, 0.06, 0.085) * (1.0 + day * 1.5);
+        self.amb_col = Vec3::new(0.04, 0.05, 0.075) * (1.0 + day * 1.15);
         self.sun_dir = sd;
-        self.sun_col = Vec3::new(1.0, 0.85 - dusk * 0.3, 0.6 - dusk * 0.35) * (1.0 - weather_dark * 0.8);
+        self.sun_col = Vec3::new(1.0, 0.86 - dusk * 0.28, 0.62 - dusk * 0.34) * (1.0 - weather_dark * 0.8);
         self.night = 1.0 - day;
         self.warm = dusk;
         self.shadow_strength = (sd.y * 4.0).clamp(0.0, 1.0) * (1.0 - weather_dark * 0.9);
         (day, sd)
     }
 
-    pub fn push_clouds(&mut self) {
-        let off = (self.time * 1.2) % 192.0 - 96.0;
-        let cc = self.hor.lerp(self.sky_col, 0.5) * 0.92;
-        let c = [cc.x, cc.y, cc.z];
-        for &[cx, cz] in &self.cloud_cells {
-            let m = Mat4::from_translation(Vec3::new(WX as f32 * 0.5 + off + cx, 132.0, WZ as f32 * 0.5 + cz))
-                * Mat4::from_scale(Vec3::new(12.0, 2.5, 12.0));
-            self.box_opaque.push(BoxInstance::solid(m, c, [0.0; 3], 1.0, 1.0));
-        }
+    pub fn push_clouds(&mut self, _cam_x: f32, _cam_z: f32) {
+        // Alte Würfelwolken ersetzt durch echtes volumetrisches 3D-Raymarching in `shaders/sky.frag`.
     }
 
     pub fn push_outline(&mut self, x: i32, y: i32, z: i32, rgb: [f32; 3], alpha: f32) {
@@ -1300,7 +1471,9 @@ impl VkRenderer {
         let shadow_on = if scene.render_3d && self.shadows_enabled && self.sun_dir.y > 0.06 { self.shadow_strength } else { 0.0 };
         self.sun_info = SunInfo { x: self.sun_dir.x, y: self.sun_dir.y, z: self.sun_dir.z, on: shadow_on };
         let mut do_sh = false;
+        let mut do_sh_far = false;
         let mut l_vp = Mat4::IDENTITY;
+        let mut l_vp_far = Mat4::IDENTITY;
         if shadow_on > 0.01 {
             let moved = self.last_shadow_pos.map_or(true, |p| p.distance_squared(scene.cam_pos) > 9.0);
             do_sh = (self.shadow_frame % 4 == 0) || moved;
@@ -1331,12 +1504,51 @@ impl VkRenderer {
                 self.shadow_m = bias * l_vp;
                 self.last_shadow_pos = Some(scene.cam_pos);
             }
+
+            let moved_far = self.last_shadow_pos_far.map_or(true, |p| p.distance_squared(scene.cam_pos) > 576.0);
+            do_sh_far = (self.shadow_frame_far % 16 == 0) || moved_far;
+            self.shadow_frame_far = self.shadow_frame_far.wrapping_add(1);
+            if do_sh_far {
+                let sy = self.sun_dir.y.max(0.2);
+                let lift = ((WY as f32 + 12.0 - scene.cam_pos.y) / sy + 18.0).min(280.0);
+                let far = lift + 180.0 / sy;
+                let l_proj = Mat4::orthographic_rh(-136.0, 136.0, -136.0, 136.0, 0.5, far);
+                let mut l_pos = scene.cam_pos + self.sun_dir * lift;
+                let l_view0 = Mat4::look_at_rh(l_pos, scene.cam_pos, Vec3::Y);
+                let ts = 272.0 / SHADOW_FAR_SZ as f32;
+                let p_l = l_view0.project_point3(scene.cam_pos);
+                let dx = p_l.x - (p_l.x / ts).round() * ts;
+                let dy = p_l.y - (p_l.y / ts).round() * ts;
+                let inv_q = l_view0.inverse();
+                let right = inv_q.x_axis.truncate();
+                let up = inv_q.y_axis.truncate();
+                l_pos += right * dx + up * dy;
+                let l_view = Mat4::look_at_rh(l_pos, scene.cam_pos + right * dx + up * dy, Vec3::Y);
+                l_vp_far = l_proj * l_view;
+                let bias = Mat4::from_cols_array(&[
+                    0.5, 0.0, 0.0, 0.0,
+                    0.0, 0.5, 0.0, 0.0,
+                    0.0, 0.0, 1.0, 0.0,
+                    0.5, 0.5, 0.0, 1.0,
+                ]);
+                self.shadow_m_far = bias * l_vp_far;
+                self.last_shadow_pos_far = Some(scene.cam_pos);
+            }
         }
+
+        let vol_valid_now = scene.render_3d
+            && self.vol_valid
+            && !scene.underwater
+            && self.prev_cam_pos.distance_squared(scene.cam_pos) < 144.0;
+        let vol_frame_f = (self.vol_frame % 64) as f32;
 
         // Frame UBO befüllen
         let ubo = FrameUbo {
             view_proj: vp.to_cols_array_2d(),
+            inv_view_proj: vp.inverse().to_cols_array_2d(),
+            prev_view_proj: self.prev_vp.to_cols_array_2d(),
             shadow_m: self.shadow_m.to_cols_array_2d(),
+            shadow_m_far: self.shadow_m_far.to_cols_array_2d(),
             cam_pos: [scene.cam_pos.x, scene.cam_pos.y, scene.cam_pos.z, 1.0],
             sky_col: [self.sky_col.x, self.sky_col.y, self.sky_col.z, 1.0],
             amb: [self.amb_col.x, self.amb_col.y, self.amb_col.z, 1.0],
@@ -1344,7 +1556,12 @@ impl VkRenderer {
             fog_col: [fog_col.x, fog_col.y, fog_col.z, 1.0],
             sun_dir: [self.sun_dir.x, self.sun_dir.y, self.sun_dir.z, 0.0],
             params0: [self.time, fog_far, if scene.underwater { 1.0 } else { 0.0 }, scene.lightning_flash],
-            params1: [shadow_on, if self.near_fade { 1.0 } else { 0.0 }, 0.0, 0.0],
+            params1: [
+                shadow_on,
+                if self.near_fade { 1.0 } else { 0.0 },
+                if vol_valid_now { 1.0 } else { 0.0 },
+                vol_frame_f,
+            ],
         };
         unsafe {
             std::ptr::copy_nonoverlapping(&ubo, self.frames[fi].ubo_ptr as *mut FrameUbo, 1);
@@ -1436,13 +1653,63 @@ impl VkRenderer {
                 let sh_frustum = Frustum::from_vp(l_vp);
                 for s in self.sections.values() {
                     if s.op.is_none() && s.cut.is_none() { continue; }
-                    let ox = (s.cx * CS) as f32;
-                    let oy = (s.cy * CS) as f32;
-                    let oz = (s.cz * CS) as f32;
+                    if let Some(h) = self.render_hole {
+                        let bx = s.cx * CS as i32;
+                        let bz = s.cz * CS as i32;
+                        if bx < h[0] || bz < h[1] || bx + CS as i32 > h[2] || bz + CS as i32 > h[3] { continue; }
+                    }
+                    let ox = (s.cx * CS as i32) as f32;
+                    let oy = (s.cy * CS as i32) as f32;
+                    let oz = (s.cz * CS as i32) as f32;
                     if !sh_frustum.intersects_aabb(Vec3::new(ox, oy, oz), Vec3::new(ox + CS as f32, oy + CS as f32, oz + CS as f32)) {
                         continue;
                     }
                     let pc = DepthPC { light_vp: l_vp.to_cols_array_2d(), origin: [ox, oy, oz, 0.0] };
+                    dev.cmd_push_constants(cmd, self.depth_pipe.layout, vk::ShaderStageFlags::VERTEX, 0, as_bytes(std::slice::from_ref(&pc)));
+                    if let Some(m) = &s.op {
+                        bind_idx_if_needed(dev, cmd, m.idx_kind, &mut cur_u32, self.idx16_arena.buf.buf, self.idx32_arena.buf.buf);
+                        dev.cmd_draw_indexed(cmd, m.idx_count, 1, m.first_idx, m.first_vert, 0);
+                        self.last_draw_calls += 1;
+                    }
+                    if let Some(m) = &s.cut {
+                        bind_idx_if_needed(dev, cmd, m.idx_kind, &mut cur_u32, self.idx16_arena.buf.buf, self.idx32_arena.buf.buf);
+                        dev.cmd_draw_indexed(cmd, m.idx_count, 1, m.first_idx, m.first_vert, 0);
+                        self.last_draw_calls += 1;
+                    }
+                }
+                dev.cmd_end_render_pass(cmd);
+            }
+
+            // 1b. Schatten-Kaskade 1 (Fernbereich ±136 m für Tal- & Rückenschatten + God Rays!)
+            if do_sh_far {
+                let clear_d = vk::ClearValue { depth_stencil: vk::ClearDepthStencilValue { depth: 1.0, stencil: 0 } };
+                let rp_b = vk::RenderPassBeginInfo::default()
+                    .render_pass(self.shadow_rp)
+                    .framebuffer(self.shadow_fb_far)
+                    .render_area(vk::Rect2D { offset: vk::Offset2D { x: 0, y: 0 }, extent: vk::Extent2D { width: SHADOW_FAR_SZ, height: SHADOW_FAR_SZ } })
+                    .clear_values(std::slice::from_ref(&clear_d));
+                dev.cmd_begin_render_pass(cmd, &rp_b, vk::SubpassContents::INLINE);
+                set_vp_sc(dev, cmd, 0.0, 0.0, SHADOW_FAR_SZ as f32, SHADOW_FAR_SZ as f32, SHADOW_FAR_SZ, SHADOW_FAR_SZ);
+                dev.cmd_bind_pipeline(cmd, vk::PipelineBindPoint::GRAPHICS, self.depth_pipe.pipeline);
+                dev.cmd_bind_descriptor_sets(cmd, vk::PipelineBindPoint::GRAPHICS, self.depth_pipe.layout, 0, &[self.depth_set], &[]);
+                dev.cmd_bind_vertex_buffers(cmd, 0, &[self.vert_arena.buf.buf], &[0]);
+                let mut cur_u32: Option<bool> = None;
+
+                let sh_frustum = Frustum::from_vp(l_vp_far);
+                for s in self.sections.values() {
+                    if s.op.is_none() && s.cut.is_none() { continue; }
+                    if let Some(h) = self.render_hole {
+                        let bx = s.cx * CS as i32;
+                        let bz = s.cz * CS as i32;
+                        if bx < h[0] || bz < h[1] || bx + CS as i32 > h[2] || bz + CS as i32 > h[3] { continue; }
+                    }
+                    let ox = (s.cx * CS as i32) as f32;
+                    let oy = (s.cy * CS as i32) as f32;
+                    let oz = (s.cz * CS as i32) as f32;
+                    if !sh_frustum.intersects_aabb(Vec3::new(ox, oy, oz), Vec3::new(ox + CS as f32, oy + CS as f32, oz + CS as f32)) {
+                        continue;
+                    }
+                    let pc = DepthPC { light_vp: l_vp_far.to_cols_array_2d(), origin: [ox, oy, oz, 0.0] };
                     dev.cmd_push_constants(cmd, self.depth_pipe.layout, vk::ShaderStageFlags::VERTEX, 0, as_bytes(std::slice::from_ref(&pc)));
                     if let Some(m) = &s.op {
                         bind_idx_if_needed(dev, cmd, m.idx_kind, &mut cur_u32, self.idx16_arena.buf.buf, self.idx32_arena.buf.buf);
@@ -1481,6 +1748,7 @@ impl VkRenderer {
                     sun_col: [self.sun_col.x, self.sun_col.y, self.sun_col.z, 0.0],
                 };
                 dev.cmd_bind_pipeline(cmd, vk::PipelineBindPoint::GRAPHICS, self.sky_pipe.pipeline);
+                dev.cmd_bind_descriptor_sets(cmd, vk::PipelineBindPoint::GRAPHICS, self.sky_pipe.layout, 0, &[self.box_sets[fi]], &[]);
                 dev.cmd_push_constants(
                     cmd,
                     self.sky_pipe.layout,
@@ -1495,24 +1763,36 @@ impl VkRenderer {
                 // Sichtbare Chunks vorfiltern
                 let mut visible: Vec<&GpuSection> = Vec::with_capacity(self.sections.len());
                 for s in self.sections.values() {
-                    let ox = (s.cx * CS) as f32;
-                    let oy = (s.cy * CS) as f32;
-                    let oz = (s.cz * CS) as f32;
+                    if let Some(h) = self.render_hole {
+                        let bx = s.cx * CS as i32;
+                        let bz = s.cz * CS as i32;
+                        if bx < h[0] || bz < h[1] || bx + CS as i32 > h[2] || bz + CS as i32 > h[3] { continue; }
+                    }
+                    let ox = (s.cx * CS as i32) as f32;
+                    let oy = (s.cy * CS as i32) as f32;
+                    let oz = (s.cz * CS as i32) as f32;
                     if frustum.intersects_aabb(Vec3::new(ox, oy, oz), Vec3::new(ox + CS as f32, oy + CS as f32, oz + CS as f32)) {
                         visible.push(s);
                     }
                 }
                 self.last_drawn_sections = visible.len();
 
-                // 2b. Voxy-ähnliche Fern-LOD-Ringe (1 einziger Draw Call für ~3000 Blöcke!)
+                // 2b. Ferne LOD-Ringe: texturiertes Gelände + Baumimpostoren, danach Wasser.
                 if self.lod_enabled && self.lod_idx_count > 0 {
                     if let (Some(lvbo), Some(libo)) = (&self.lod_vbo, &self.lod_ibo) {
                         dev.cmd_bind_pipeline(cmd, vk::PipelineBindPoint::GRAPHICS, self.lod_pipe.pipeline);
-                        dev.cmd_bind_descriptor_sets(cmd, vk::PipelineBindPoint::GRAPHICS, self.lod_pipe.layout, 0, &[self.box_sets[fi]], &[]);
+                        dev.cmd_bind_descriptor_sets(cmd, vk::PipelineBindPoint::GRAPHICS, self.lod_pipe.layout, 0, &[self.terrain_sets[fi]], &[]);
                         dev.cmd_bind_vertex_buffers(cmd, 0, &[lvbo.buf], &[0]);
                         dev.cmd_bind_index_buffer(cmd, libo.buf, 0, vk::IndexType::UINT32);
-                        dev.cmd_draw_indexed(cmd, self.lod_idx_count, 1, 0, 0, 0);
-                        self.last_draw_calls += 1;
+                        if self.lod_opaque_idx_count > 0 {
+                            dev.cmd_draw_indexed(cmd, self.lod_opaque_idx_count, 1, 0, 0, 0);
+                            self.last_draw_calls += 1;
+                        }
+                        let water_idx = self.lod_idx_count - self.lod_opaque_idx_count;
+                        if water_idx > 0 {
+                            dev.cmd_draw_indexed(cmd, water_idx, 1, self.lod_opaque_idx_count, 0, 0);
+                            self.last_draw_calls += 1;
+                        }
                     }
                 }
 
@@ -1523,7 +1803,7 @@ impl VkRenderer {
                 let mut cur_u32: Option<bool> = None;
                 for s in &visible {
                     if let Some(m) = &s.op {
-                        let pc = TerrainPC { origin: [(s.cx * CS) as f32, (s.cy * CS) as f32, (s.cz * CS) as f32], is_water: 0 };
+                        let pc = TerrainPC { origin: [(s.cx * CS as i32) as f32, (s.cy * CS as i32) as f32, (s.cz * CS as i32) as f32], is_water: 0 };
                         dev.cmd_push_constants(cmd, self.terrain_op_pipe.layout, vk::ShaderStageFlags::VERTEX | vk::ShaderStageFlags::FRAGMENT, 0, as_bytes(std::slice::from_ref(&pc)));
                         bind_idx_if_needed(dev, cmd, m.idx_kind, &mut cur_u32, self.idx16_arena.buf.buf, self.idx32_arena.buf.buf);
                         dev.cmd_draw_indexed(cmd, m.idx_count, 1, m.first_idx, m.first_vert, 0);
@@ -1535,7 +1815,7 @@ impl VkRenderer {
                 dev.cmd_bind_pipeline(cmd, vk::PipelineBindPoint::GRAPHICS, self.terrain_cut_pipe.pipeline);
                 for s in &visible {
                     if let Some(m) = &s.cut {
-                        let pc = TerrainPC { origin: [(s.cx * CS) as f32, (s.cy * CS) as f32, (s.cz * CS) as f32], is_water: 0 };
+                        let pc = TerrainPC { origin: [(s.cx * CS as i32) as f32, (s.cy * CS as i32) as f32, (s.cz * CS as i32) as f32], is_water: 0 };
                         dev.cmd_push_constants(cmd, self.terrain_cut_pipe.layout, vk::ShaderStageFlags::VERTEX | vk::ShaderStageFlags::FRAGMENT, 0, as_bytes(std::slice::from_ref(&pc)));
                         bind_idx_if_needed(dev, cmd, m.idx_kind, &mut cur_u32, self.idx16_arena.buf.buf, self.idx32_arena.buf.buf);
                         dev.cmd_draw_indexed(cmd, m.idx_count, 1, m.first_idx, m.first_vert, 0);
@@ -1570,14 +1850,51 @@ impl VkRenderer {
                     self.last_draw_calls += 1;
                 }
 
-                // 2f. Wasser (transparent, Depth-Write aus)
+                // Ende Pass 2a (Opak) -> Hintergrund & Tiefe für echtes Brechungs-/Absorptions-Wasser kopieren!
+                dev.cmd_end_render_pass(cmd);
+
+                let extent3d = vk::Extent3D { width: fw, height: fh, depth: 1 };
+                let col_region = vk::ImageCopy {
+                    src_subresource: vk::ImageSubresourceLayers { aspect_mask: vk::ImageAspectFlags::COLOR, mip_level: 0, base_array_layer: 0, layer_count: 1 },
+                    src_offset: vk::Offset3D::default(),
+                    dst_subresource: vk::ImageSubresourceLayers { aspect_mask: vk::ImageAspectFlags::COLOR, mip_level: 0, base_array_layer: 0, layer_count: 1 },
+                    dst_offset: vk::Offset3D::default(),
+                    extent: extent3d,
+                };
+                let dep_region = vk::ImageCopy {
+                    src_subresource: vk::ImageSubresourceLayers { aspect_mask: vk::ImageAspectFlags::DEPTH, mip_level: 0, base_array_layer: 0, layer_count: 1 },
+                    src_offset: vk::Offset3D::default(),
+                    dst_subresource: vk::ImageSubresourceLayers { aspect_mask: vk::ImageAspectFlags::DEPTH, mip_level: 0, base_array_layer: 0, layer_count: 1 },
+                    dst_offset: vk::Offset3D::default(),
+                    extent: extent3d,
+                };
+                vk_ctx::barrier_image(dev, cmd, self.offscreen.hdr_col.img, vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL, vk::ImageLayout::TRANSFER_SRC_OPTIMAL, vk::ImageAspectFlags::COLOR, 0, 1, 0, 1);
+                vk_ctx::barrier_image(dev, cmd, self.offscreen.hdr_depth.img, vk::ImageLayout::DEPTH_STENCIL_READ_ONLY_OPTIMAL, vk::ImageLayout::TRANSFER_SRC_OPTIMAL, vk::ImageAspectFlags::DEPTH, 0, 1, 0, 1);
+                vk_ctx::barrier_image(dev, cmd, self.offscreen.water_bg_col.img, vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL, vk::ImageLayout::TRANSFER_DST_OPTIMAL, vk::ImageAspectFlags::COLOR, 0, 1, 0, 1);
+                vk_ctx::barrier_image(dev, cmd, self.offscreen.water_bg_depth.img, vk::ImageLayout::DEPTH_STENCIL_READ_ONLY_OPTIMAL, vk::ImageLayout::TRANSFER_DST_OPTIMAL, vk::ImageAspectFlags::DEPTH, 0, 1, 0, 1);
+                dev.cmd_copy_image(cmd, self.offscreen.hdr_col.img, vk::ImageLayout::TRANSFER_SRC_OPTIMAL, self.offscreen.water_bg_col.img, vk::ImageLayout::TRANSFER_DST_OPTIMAL, &[col_region]);
+                dev.cmd_copy_image(cmd, self.offscreen.hdr_depth.img, vk::ImageLayout::TRANSFER_SRC_OPTIMAL, self.offscreen.water_bg_depth.img, vk::ImageLayout::TRANSFER_DST_OPTIMAL, &[dep_region]);
+                vk_ctx::barrier_image(dev, cmd, self.offscreen.hdr_col.img, vk::ImageLayout::TRANSFER_SRC_OPTIMAL, vk::ImageLayout::COLOR_ATTACHMENT_OPTIMAL, vk::ImageAspectFlags::COLOR, 0, 1, 0, 1);
+                vk_ctx::barrier_image(dev, cmd, self.offscreen.hdr_depth.img, vk::ImageLayout::TRANSFER_SRC_OPTIMAL, vk::ImageLayout::DEPTH_STENCIL_ATTACHMENT_OPTIMAL, vk::ImageAspectFlags::DEPTH, 0, 1, 0, 1);
+                vk_ctx::barrier_image(dev, cmd, self.offscreen.water_bg_col.img, vk::ImageLayout::TRANSFER_DST_OPTIMAL, vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL, vk::ImageAspectFlags::COLOR, 0, 1, 0, 1);
+                vk_ctx::barrier_image(dev, cmd, self.offscreen.water_bg_depth.img, vk::ImageLayout::TRANSFER_DST_OPTIMAL, vk::ImageLayout::DEPTH_STENCIL_READ_ONLY_OPTIMAL, vk::ImageAspectFlags::DEPTH, 0, 1, 0, 1);
+
+                // Pass 2b: Realistisches Wasser + transparente Box-Instanzen
+                let wp_b = vk::RenderPassBeginInfo::default()
+                    .render_pass(self.hdr_water_rp)
+                    .framebuffer(self.offscreen.hdr_water_fb)
+                    .render_area(vk::Rect2D { offset: vk::Offset2D { x: 0, y: 0 }, extent: vk::Extent2D { width: fw, height: fh } });
+                dev.cmd_begin_render_pass(cmd, &wp_b, vk::SubpassContents::INLINE);
+                set_vp_sc(dev, cmd, 0.0, fh as f32, fw as f32, -(fh as f32), fw, fh);
+
+                // 2f. Wasser (Tiefenabsorption, Brechung, fBm-Normalen, Spiegelung, Uferschaum!)
                 dev.cmd_bind_pipeline(cmd, vk::PipelineBindPoint::GRAPHICS, self.terrain_wat_pipe.pipeline);
-                dev.cmd_bind_descriptor_sets(cmd, vk::PipelineBindPoint::GRAPHICS, self.terrain_wat_pipe.layout, 0, &[self.terrain_sets[fi]], &[]);
+                dev.cmd_bind_descriptor_sets(cmd, vk::PipelineBindPoint::GRAPHICS, self.terrain_wat_pipe.layout, 0, &[self.water_sets[fi]], &[]);
                 dev.cmd_bind_vertex_buffers(cmd, 0, &[self.vert_arena.buf.buf], &[0]);
                 let mut cur_u32_w: Option<bool> = None;
                 for s in &visible {
                     if let Some(m) = &s.wat {
-                        let pc = TerrainPC { origin: [(s.cx * CS) as f32, (s.cy * CS) as f32, (s.cz * CS) as f32], is_water: 1 };
+                        let pc = TerrainPC { origin: [(s.cx * CS as i32) as f32, (s.cy * CS as i32) as f32, (s.cz * CS as i32) as f32], is_water: 1 };
                         dev.cmd_push_constants(cmd, self.terrain_wat_pipe.layout, vk::ShaderStageFlags::VERTEX | vk::ShaderStageFlags::FRAGMENT, 0, as_bytes(std::slice::from_ref(&pc)));
                         bind_idx_if_needed(dev, cmd, m.idx_kind, &mut cur_u32_w, self.idx16_arena.buf.buf, self.idx32_arena.buf.buf);
                         dev.cmd_draw_indexed(cmd, m.idx_count, 1, m.first_idx, m.first_vert, 0);
@@ -1597,6 +1914,35 @@ impl VkRenderer {
             }
             dev.cmd_end_render_pass(cmd);
 
+            // 2h. Half-Res 3D-Volumennebel-Pass mit Temporal Accumulation (TAA!)
+            if scene.render_3d {
+                let vrp = vk::RenderPassBeginInfo::default()
+                    .render_pass(self.vol_rp)
+                    .framebuffer(self.offscreen.vol_fb[fi])
+                    .render_area(vk::Rect2D { offset: vk::Offset2D { x: 0, y: 0 }, extent: vk::Extent2D { width: bw, height: bh } });
+                dev.cmd_begin_render_pass(cmd, &vrp, vk::SubpassContents::INLINE);
+                set_vp_sc(dev, cmd, 0.0, 0.0, bw as f32, bh as f32, bw, bh);
+                dev.cmd_bind_pipeline(cmd, vk::PipelineBindPoint::GRAPHICS, self.vol_pipe.pipeline);
+                dev.cmd_bind_descriptor_sets(cmd, vk::PipelineBindPoint::GRAPHICS, self.vol_pipe.layout, 0, &[self.vol_sets[fi]], &[]);
+                dev.cmd_draw(cmd, 3, 1, 0, 0);
+                dev.cmd_end_render_pass(cmd);
+                self.last_draw_calls += 1;
+
+                // Aktuelle Tiefe für TAA-Reprojection im nächsten Frame sichern
+                let dep_region = vk::ImageCopy {
+                    src_subresource: vk::ImageSubresourceLayers { aspect_mask: vk::ImageAspectFlags::DEPTH, mip_level: 0, base_array_layer: 0, layer_count: 1 },
+                    src_offset: vk::Offset3D::default(),
+                    dst_subresource: vk::ImageSubresourceLayers { aspect_mask: vk::ImageAspectFlags::DEPTH, mip_level: 0, base_array_layer: 0, layer_count: 1 },
+                    dst_offset: vk::Offset3D::default(),
+                    extent: vk::Extent3D { width: fw, height: fh, depth: 1 },
+                };
+                vk_ctx::barrier_image(dev, cmd, self.offscreen.hdr_depth.img, vk::ImageLayout::DEPTH_STENCIL_READ_ONLY_OPTIMAL, vk::ImageLayout::TRANSFER_SRC_OPTIMAL, vk::ImageAspectFlags::DEPTH, 0, 1, 0, 1);
+                vk_ctx::barrier_image(dev, cmd, self.offscreen.vol_prev_depth.img, vk::ImageLayout::DEPTH_STENCIL_READ_ONLY_OPTIMAL, vk::ImageLayout::TRANSFER_DST_OPTIMAL, vk::ImageAspectFlags::DEPTH, 0, 1, 0, 1);
+                dev.cmd_copy_image(cmd, self.offscreen.hdr_depth.img, vk::ImageLayout::TRANSFER_SRC_OPTIMAL, self.offscreen.vol_prev_depth.img, vk::ImageLayout::TRANSFER_DST_OPTIMAL, &[dep_region]);
+                vk_ctx::barrier_image(dev, cmd, self.offscreen.hdr_depth.img, vk::ImageLayout::TRANSFER_SRC_OPTIMAL, vk::ImageLayout::DEPTH_STENCIL_READ_ONLY_OPTIMAL, vk::ImageAspectFlags::DEPTH, 0, 1, 0, 1);
+                vk_ctx::barrier_image(dev, cmd, self.offscreen.vol_prev_depth.img, vk::ImageLayout::TRANSFER_DST_OPTIMAL, vk::ImageLayout::DEPTH_STENCIL_READ_ONLY_OPTIMAL, vk::ImageAspectFlags::DEPTH, 0, 1, 0, 1);
+            }
+
             // 3. Bloom (Half-Res Bright + 2× Separable Gaussian Blur)
             if scene.render_3d && self.bloom_enabled {
                 let rp0 = vk::RenderPassBeginInfo::default()
@@ -1607,7 +1953,7 @@ impl VkRenderer {
                 set_vp_sc(dev, cmd, 0.0, 0.0, bw as f32, bh as f32, bw, bh);
                 dev.cmd_bind_pipeline(cmd, vk::PipelineBindPoint::GRAPHICS, self.bright_pipe.pipeline);
                 dev.cmd_bind_descriptor_sets(cmd, vk::PipelineBindPoint::GRAPHICS, self.bright_pipe.layout, 0, &[self.bright_set], &[]);
-                let thresh = 1.02f32;
+                let thresh = 0.92f32;
                 dev.cmd_push_constants(cmd, self.bright_pipe.layout, vk::ShaderStageFlags::FRAGMENT, 0, as_bytes(std::slice::from_ref(&thresh)));
                 dev.cmd_draw(cmd, 3, 1, 0, 0);
                 dev.cmd_end_render_pass(cmd);
@@ -1648,14 +1994,38 @@ impl VkRenderer {
             dev.cmd_begin_render_pass(cmd, &pr_b, vk::SubpassContents::INLINE);
             set_vp_sc(dev, cmd, 0.0, 0.0, sc_w as f32, sc_h as f32, sc_w, sc_h);
 
-            let comp_pc = [
-                if scene.render_3d && self.bloom_enabled { 0.42f32 } else { 0.0 },
-                0.32f32,
-                self.warm,
-                scene.hurt_flash,
+            // Sonne auf Bildschirmkoordinaten projizieren für tiefen-maskierte God Rays
+            let sun_p = vp_no_trans * (self.sun_dir * 100.0).extend(1.0);
+            let sun_sx = if sun_p.w > 0.001 { (sun_p.x / sun_p.w) * 0.5 + 0.5 } else { 0.5 };
+            let sun_sy = if sun_p.w > 0.001 { 0.5 - (sun_p.y / sun_p.w) * 0.5 } else { 0.5 };
+            let cam_fwd = -scene.view.inverse().z_axis.truncate().normalize();
+            let sun_dot = cam_fwd.dot(self.sun_dir).clamp(0.0, 1.0);
+            let sun_elev = ((self.sun_dir.y + 0.04) * 3.8).clamp(0.0, 1.0);
+            let sun_on_screen = if sun_p.w > 0.001 {
+                let ex = (1.0 - (sun_sx - 0.5).abs() * 0.72).clamp(0.0, 1.0);
+                let ey = (1.0 - (sun_sy - 0.5).abs() * 0.72).clamp(0.0, 1.0);
+                ex * ey
+            } else {
+                0.0
+            };
+            let sun_vis_fac = (self.sun_col.x * 0.9).clamp(0.0, 1.0);
+            let ray_strength = if scene.render_3d && !scene.underwater && self.sun_dir.y > -0.04 {
+                sun_dot.powf(1.5) * sun_elev * sun_on_screen * sun_vis_fac * 0.95
+            } else {
+                0.0
+            };
+            let comp_pc: [[f32; 4]; 3] = [
+                [
+                    if scene.render_3d && self.bloom_enabled { 0.52f32 } else { 0.0 },
+                    0.34f32,
+                    self.warm,
+                    scene.hurt_flash,
+                ],
+                [sun_sx, sun_sy, ray_strength, self.time],
+                [self.sun_col.x, self.sun_col.y, self.sun_col.z, if scene.underwater { 1.0 } else { 0.0 }],
             ];
             dev.cmd_bind_pipeline(cmd, vk::PipelineBindPoint::GRAPHICS, self.comp_pipe.pipeline);
-            dev.cmd_bind_descriptor_sets(cmd, vk::PipelineBindPoint::GRAPHICS, self.comp_pipe.layout, 0, &[self.comp_set], &[]);
+            dev.cmd_bind_descriptor_sets(cmd, vk::PipelineBindPoint::GRAPHICS, self.comp_pipe.layout, 0, &[self.comp_sets[fi]], &[]);
             dev.cmd_push_constants(cmd, self.comp_pipe.layout, vk::ShaderStageFlags::FRAGMENT, 0, as_bytes(&comp_pc));
             dev.cmd_draw(cmd, 3, 1, 0, 0);
             self.last_draw_calls += 1;
@@ -1728,6 +2098,10 @@ impl VkRenderer {
         self.box_opaque.clear();
         self.box_trans.clear();
         self.sprites.clear();
+        self.prev_vp = vp;
+        self.prev_cam_pos = scene.cam_pos;
+        self.vol_valid = scene.render_3d && !scene.underwater;
+        self.vol_frame = self.vol_frame.wrapping_add(1);
         self.frame_idx = (self.frame_idx + 1) % MAX_FRAMES;
         self.frame_waited = false;
         self.epoch = self.epoch.wrapping_add(1);
@@ -1776,7 +2150,10 @@ impl Drop for VkRenderer {
             self.offscreen.destroy(dev);
             dev.destroy_framebuffer(self.shadow_fb, None);
             self.shadow_img.destroy(dev);
+            dev.destroy_framebuffer(self.shadow_fb_far, None);
+            self.shadow_img_far.destroy(dev);
             self.atlas_tex.destroy(dev);
+            self.normal_tex.destroy(dev);
             self.icon_tex.destroy(dev);
             self.map_tex.destroy(dev);
             self.font_tex.destroy(dev);
@@ -1795,18 +2172,23 @@ impl Drop for VkRenderer {
             self.box_op_pipe.destroy(dev);
             self.box_tr_pipe.destroy(dev);
             self.sprite_pipe.destroy(dev);
+            self.vol_pipe.destroy(dev);
             self.bright_pipe.destroy(dev);
             self.blur_pipe.destroy(dev);
             self.comp_pipe.destroy(dev);
             self.ui_pipe.destroy(dev);
             dev.destroy_descriptor_pool(self.desc_pool, None);
             dev.destroy_descriptor_set_layout(self.terrain_dsl, None);
+            dev.destroy_descriptor_set_layout(self.water_dsl, None);
+            dev.destroy_descriptor_set_layout(self.vol_dsl, None);
             dev.destroy_descriptor_set_layout(self.depth_dsl, None);
             dev.destroy_descriptor_set_layout(self.box_dsl, None);
             dev.destroy_descriptor_set_layout(self.single_tex_dsl, None);
             dev.destroy_descriptor_set_layout(self.comp_dsl, None);
             dev.destroy_render_pass(self.shadow_rp, None);
             dev.destroy_render_pass(self.hdr_rp, None);
+            dev.destroy_render_pass(self.hdr_water_rp, None);
+            dev.destroy_render_pass(self.vol_rp, None);
             dev.destroy_render_pass(self.bloom_rp, None);
             dev.destroy_render_pass(self.present_rp, None);
         }
@@ -1896,19 +2278,42 @@ fn create_present_framebuffers(dev: &ash::Device, rp: vk::RenderPass, sc: &Swapc
         .collect()
 }
 
-fn create_offscreen(ctx: &VkContext, hdr_rp: vk::RenderPass, bloom_rp: vk::RenderPass, w: u32, h: u32) -> OffscreenSet {
+fn create_offscreen(
+    ctx: &VkContext,
+    hdr_rp: vk::RenderPass,
+    hdr_water_rp: vk::RenderPass,
+    vol_rp: vk::RenderPass,
+    bloom_rp: vk::RenderPass,
+    w: u32,
+    h: u32,
+) -> OffscreenSet {
     let w = w.max(1);
     let h = h.max(1);
     let bw = (w / 2).max(1);
     let bh = (h / 2).max(1);
     let hdr_col = ctx.create_image(
         w, h, 1, 1, vk::Format::R16G16B16A16_SFLOAT,
-        vk::ImageUsageFlags::COLOR_ATTACHMENT | vk::ImageUsageFlags::SAMPLED,
+        vk::ImageUsageFlags::COLOR_ATTACHMENT | vk::ImageUsageFlags::SAMPLED | vk::ImageUsageFlags::TRANSFER_SRC,
         vk::ImageAspectFlags::COLOR, vk::ImageViewType::TYPE_2D,
     );
     let hdr_depth = ctx.create_image(
         w, h, 1, 1, ctx.depth_format,
-        vk::ImageUsageFlags::DEPTH_STENCIL_ATTACHMENT,
+        vk::ImageUsageFlags::DEPTH_STENCIL_ATTACHMENT | vk::ImageUsageFlags::SAMPLED | vk::ImageUsageFlags::TRANSFER_SRC,
+        vk::ImageAspectFlags::DEPTH, vk::ImageViewType::TYPE_2D,
+    );
+    let water_bg_col = ctx.create_image(
+        w, h, 1, 1, vk::Format::R16G16B16A16_SFLOAT,
+        vk::ImageUsageFlags::SAMPLED | vk::ImageUsageFlags::TRANSFER_DST,
+        vk::ImageAspectFlags::COLOR, vk::ImageViewType::TYPE_2D,
+    );
+    let water_bg_depth = ctx.create_image(
+        w, h, 1, 1, ctx.depth_format,
+        vk::ImageUsageFlags::DEPTH_STENCIL_ATTACHMENT | vk::ImageUsageFlags::SAMPLED | vk::ImageUsageFlags::TRANSFER_DST,
+        vk::ImageAspectFlags::DEPTH, vk::ImageViewType::TYPE_2D,
+    );
+    let vol_prev_depth = ctx.create_image(
+        w, h, 1, 1, ctx.depth_format,
+        vk::ImageUsageFlags::DEPTH_STENCIL_ATTACHMENT | vk::ImageUsageFlags::SAMPLED | vk::ImageUsageFlags::TRANSFER_DST,
         vk::ImageAspectFlags::DEPTH, vk::ImageViewType::TYPE_2D,
     );
     let hdr_fb = unsafe {
@@ -1919,6 +2324,33 @@ fn create_offscreen(ctx: &VkContext, hdr_rp: vk::RenderPass, bloom_rp: vk::Rende
             .width(w).height(h).layers(1);
         ctx.device.create_framebuffer(&info, None).unwrap()
     };
+    let hdr_water_fb = unsafe {
+        let atts = [hdr_col.view, hdr_depth.view];
+        let info = vk::FramebufferCreateInfo::default()
+            .render_pass(hdr_water_rp)
+            .attachments(&atts)
+            .width(w).height(h).layers(1);
+        ctx.device.create_framebuffer(&info, None).unwrap()
+    };
+    let vol_img = [
+        ctx.create_image(
+            bw, bh, 1, 1, vk::Format::R16G16B16A16_SFLOAT,
+            vk::ImageUsageFlags::COLOR_ATTACHMENT | vk::ImageUsageFlags::SAMPLED,
+            vk::ImageAspectFlags::COLOR, vk::ImageViewType::TYPE_2D,
+        ),
+        ctx.create_image(
+            bw, bh, 1, 1, vk::Format::R16G16B16A16_SFLOAT,
+            vk::ImageUsageFlags::COLOR_ATTACHMENT | vk::ImageUsageFlags::SAMPLED,
+            vk::ImageAspectFlags::COLOR, vk::ImageViewType::TYPE_2D,
+        ),
+    ];
+    let vol_fb = [0, 1].map(|i| unsafe {
+        let info = vk::FramebufferCreateInfo::default()
+            .render_pass(vol_rp)
+            .attachments(std::slice::from_ref(&vol_img[i].view))
+            .width(bw).height(bh).layers(1);
+        ctx.device.create_framebuffer(&info, None).unwrap()
+    });
     let bloom_img = [
         ctx.create_image(
             bw, bh, 1, 1, vk::Format::R16G16B16A16_SFLOAT,
@@ -1938,37 +2370,98 @@ fn create_offscreen(ctx: &VkContext, hdr_rp: vk::RenderPass, bloom_rp: vk::Rende
             .width(bw).height(bh).layers(1);
         ctx.device.create_framebuffer(&info, None).unwrap()
     });
-    // Initiale Layouts setzen, damit auch ohne Bloom/3D kein UNDEFINED gesampelt wird
+    // Initiale Layouts setzen, damit auch im ersten Frame kein UNDEFINED gesampelt wird
     ctx.immediate_submit(|dev, cmd| unsafe {
-        vk_ctx::barrier_image(
-            dev, cmd, hdr_col.img,
-            vk::ImageLayout::UNDEFINED, vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL,
-            vk::ImageAspectFlags::COLOR, 0, 1, 0, 1,
-        );
+        vk_ctx::barrier_image(dev, cmd, hdr_col.img, vk::ImageLayout::UNDEFINED, vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL, vk::ImageAspectFlags::COLOR, 0, 1, 0, 1);
+        vk_ctx::barrier_image(dev, cmd, water_bg_col.img, vk::ImageLayout::UNDEFINED, vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL, vk::ImageAspectFlags::COLOR, 0, 1, 0, 1);
+        vk_ctx::barrier_image(dev, cmd, hdr_depth.img, vk::ImageLayout::UNDEFINED, vk::ImageLayout::DEPTH_STENCIL_READ_ONLY_OPTIMAL, vk::ImageAspectFlags::DEPTH, 0, 1, 0, 1);
+        vk_ctx::barrier_image(dev, cmd, water_bg_depth.img, vk::ImageLayout::UNDEFINED, vk::ImageLayout::DEPTH_STENCIL_READ_ONLY_OPTIMAL, vk::ImageAspectFlags::DEPTH, 0, 1, 0, 1);
+        vk_ctx::barrier_image(dev, cmd, vol_prev_depth.img, vk::ImageLayout::UNDEFINED, vk::ImageLayout::DEPTH_STENCIL_READ_ONLY_OPTIMAL, vk::ImageAspectFlags::DEPTH, 0, 1, 0, 1);
         for i in 0..2 {
-            vk_ctx::barrier_image(
-                dev, cmd, bloom_img[i].img,
-                vk::ImageLayout::UNDEFINED, vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL,
-                vk::ImageAspectFlags::COLOR, 0, 1, 0, 1,
-            );
+            vk_ctx::barrier_image(dev, cmd, vol_img[i].img, vk::ImageLayout::UNDEFINED, vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL, vk::ImageAspectFlags::COLOR, 0, 1, 0, 1);
+            vk_ctx::barrier_image(dev, cmd, bloom_img[i].img, vk::ImageLayout::UNDEFINED, vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL, vk::ImageAspectFlags::COLOR, 0, 1, 0, 1);
         }
     });
-    OffscreenSet { hdr_col, hdr_depth, hdr_fb, bloom_img, bloom_fb, w, h }
+    OffscreenSet { hdr_col, hdr_depth, hdr_fb, hdr_water_fb, water_bg_col, water_bg_depth, vol_img, vol_fb, vol_prev_depth, bloom_img, bloom_fb, w, h }
 }
 
 fn update_offscreen_descs(
     dev: &ash::Device,
     off: &OffscreenSet,
     linear_sampler: vk::Sampler,
+    nearest_sampler: vk::Sampler,
+    water_sets: [vk::DescriptorSet; MAX_FRAMES],
+    vol_sets: [vk::DescriptorSet; MAX_FRAMES],
     bright_set: vk::DescriptorSet,
     blur_sets: [vk::DescriptorSet; 2],
-    comp_set: vk::DescriptorSet,
+    comp_sets: [vk::DescriptorSet; MAX_FRAMES],
 ) {
     write_img_desc(dev, bright_set, 0, off.hdr_col.view, linear_sampler);
     write_img_desc(dev, blur_sets[0], 0, off.bloom_img[0].view, linear_sampler);
     write_img_desc(dev, blur_sets[1], 0, off.bloom_img[1].view, linear_sampler);
-    write_img_desc(dev, comp_set, 0, off.hdr_col.view, linear_sampler);
-    write_img_desc(dev, comp_set, 1, off.bloom_img[0].view, linear_sampler);
+    for i in 0..MAX_FRAMES {
+        write_img_desc(dev, water_sets[i], 3, off.water_bg_col.view, linear_sampler);
+        write_img_desc_layout(dev, water_sets[i], 4, off.water_bg_depth.view, nearest_sampler, vk::ImageLayout::DEPTH_STENCIL_READ_ONLY_OPTIMAL);
+
+        write_img_desc_layout(dev, vol_sets[i], 0, off.hdr_depth.view, nearest_sampler, vk::ImageLayout::DEPTH_STENCIL_READ_ONLY_OPTIMAL);
+        write_img_desc(dev, vol_sets[i], 3, off.vol_img[1 - i].view, linear_sampler);
+        write_img_desc_layout(dev, vol_sets[i], 4, off.vol_prev_depth.view, nearest_sampler, vk::ImageLayout::DEPTH_STENCIL_READ_ONLY_OPTIMAL);
+
+        write_img_desc(dev, comp_sets[i], 0, off.hdr_col.view, linear_sampler);
+        write_img_desc(dev, comp_sets[i], 1, off.bloom_img[0].view, linear_sampler);
+        write_img_desc_layout(dev, comp_sets[i], 2, off.hdr_depth.view, nearest_sampler, vk::ImageLayout::DEPTH_STENCIL_READ_ONLY_OPTIMAL);
+        write_img_desc(dev, comp_sets[i], 3, off.vol_img[i].view, linear_sampler);
+    }
+}
+
+fn create_hdr_water_render_pass(dev: &ash::Device, depth_fmt: vk::Format) -> vk::RenderPass {
+    let atts = [
+        vk::AttachmentDescription::default()
+            .format(vk::Format::R16G16B16A16_SFLOAT)
+            .samples(vk::SampleCountFlags::TYPE_1)
+            .load_op(vk::AttachmentLoadOp::LOAD)
+            .store_op(vk::AttachmentStoreOp::STORE)
+            .stencil_load_op(vk::AttachmentLoadOp::DONT_CARE)
+            .stencil_store_op(vk::AttachmentStoreOp::DONT_CARE)
+            .initial_layout(vk::ImageLayout::COLOR_ATTACHMENT_OPTIMAL)
+            .final_layout(vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL),
+        vk::AttachmentDescription::default()
+            .format(depth_fmt)
+            .samples(vk::SampleCountFlags::TYPE_1)
+            .load_op(vk::AttachmentLoadOp::LOAD)
+            .store_op(vk::AttachmentStoreOp::STORE)
+            .stencil_load_op(vk::AttachmentLoadOp::DONT_CARE)
+            .stencil_store_op(vk::AttachmentStoreOp::DONT_CARE)
+            .initial_layout(vk::ImageLayout::DEPTH_STENCIL_ATTACHMENT_OPTIMAL)
+            .final_layout(vk::ImageLayout::DEPTH_STENCIL_READ_ONLY_OPTIMAL),
+    ];
+    let cref = vk::AttachmentReference { attachment: 0, layout: vk::ImageLayout::COLOR_ATTACHMENT_OPTIMAL };
+    let dref = vk::AttachmentReference { attachment: 1, layout: vk::ImageLayout::DEPTH_STENCIL_ATTACHMENT_OPTIMAL };
+    let sub = vk::SubpassDescription::default()
+        .pipeline_bind_point(vk::PipelineBindPoint::GRAPHICS)
+        .color_attachments(std::slice::from_ref(&cref))
+        .depth_stencil_attachment(&dref);
+    let deps = [
+        vk::SubpassDependency::default()
+            .src_subpass(vk::SUBPASS_EXTERNAL)
+            .dst_subpass(0)
+            .src_stage_mask(vk::PipelineStageFlags::TRANSFER | vk::PipelineStageFlags::COLOR_ATTACHMENT_OUTPUT | vk::PipelineStageFlags::LATE_FRAGMENT_TESTS)
+            .dst_stage_mask(vk::PipelineStageFlags::COLOR_ATTACHMENT_OUTPUT | vk::PipelineStageFlags::EARLY_FRAGMENT_TESTS | vk::PipelineStageFlags::FRAGMENT_SHADER)
+            .src_access_mask(vk::AccessFlags::TRANSFER_READ | vk::AccessFlags::TRANSFER_WRITE)
+            .dst_access_mask(vk::AccessFlags::COLOR_ATTACHMENT_READ | vk::AccessFlags::COLOR_ATTACHMENT_WRITE | vk::AccessFlags::DEPTH_STENCIL_ATTACHMENT_READ | vk::AccessFlags::DEPTH_STENCIL_ATTACHMENT_WRITE | vk::AccessFlags::SHADER_READ),
+        vk::SubpassDependency::default()
+            .src_subpass(0)
+            .dst_subpass(vk::SUBPASS_EXTERNAL)
+            .src_stage_mask(vk::PipelineStageFlags::COLOR_ATTACHMENT_OUTPUT | vk::PipelineStageFlags::LATE_FRAGMENT_TESTS)
+            .dst_stage_mask(vk::PipelineStageFlags::FRAGMENT_SHADER)
+            .src_access_mask(vk::AccessFlags::COLOR_ATTACHMENT_WRITE | vk::AccessFlags::DEPTH_STENCIL_ATTACHMENT_WRITE)
+            .dst_access_mask(vk::AccessFlags::SHADER_READ),
+    ];
+    let info = vk::RenderPassCreateInfo::default()
+        .attachments(&atts)
+        .subpasses(std::slice::from_ref(&sub))
+        .dependencies(&deps);
+    unsafe { dev.create_render_pass(&info, None).unwrap() }
 }
 
 fn create_depth_render_pass(dev: &ash::Device, depth_fmt: vk::Format) -> vk::RenderPass {
@@ -2023,11 +2516,11 @@ fn create_hdr_render_pass(dev: &ash::Device, depth_fmt: vk::Format) -> vk::Rende
             .format(depth_fmt)
             .samples(vk::SampleCountFlags::TYPE_1)
             .load_op(vk::AttachmentLoadOp::CLEAR)
-            .store_op(vk::AttachmentStoreOp::DONT_CARE)
+            .store_op(vk::AttachmentStoreOp::STORE)
             .stencil_load_op(vk::AttachmentLoadOp::DONT_CARE)
             .stencil_store_op(vk::AttachmentStoreOp::DONT_CARE)
             .initial_layout(vk::ImageLayout::UNDEFINED)
-            .final_layout(vk::ImageLayout::DEPTH_STENCIL_ATTACHMENT_OPTIMAL),
+            .final_layout(vk::ImageLayout::DEPTH_STENCIL_READ_ONLY_OPTIMAL),
     ];
     let cref = vk::AttachmentReference { attachment: 0, layout: vk::ImageLayout::COLOR_ATTACHMENT_OPTIMAL };
     let dref = vk::AttachmentReference { attachment: 1, layout: vk::ImageLayout::DEPTH_STENCIL_ATTACHMENT_OPTIMAL };
@@ -2046,9 +2539,9 @@ fn create_hdr_render_pass(dev: &ash::Device, depth_fmt: vk::Format) -> vk::Rende
         vk::SubpassDependency::default()
             .src_subpass(0)
             .dst_subpass(vk::SUBPASS_EXTERNAL)
-            .src_stage_mask(vk::PipelineStageFlags::COLOR_ATTACHMENT_OUTPUT)
+            .src_stage_mask(vk::PipelineStageFlags::COLOR_ATTACHMENT_OUTPUT | vk::PipelineStageFlags::LATE_FRAGMENT_TESTS)
             .dst_stage_mask(vk::PipelineStageFlags::FRAGMENT_SHADER)
-            .src_access_mask(vk::AccessFlags::COLOR_ATTACHMENT_WRITE)
+            .src_access_mask(vk::AccessFlags::COLOR_ATTACHMENT_WRITE | vk::AccessFlags::DEPTH_STENCIL_ATTACHMENT_WRITE)
             .dst_access_mask(vk::AccessFlags::SHADER_READ),
     ];
     let info = vk::RenderPassCreateInfo::default()
@@ -2088,9 +2581,9 @@ fn create_color_render_pass(
         vk::SubpassDependency::default()
             .src_subpass(0)
             .dst_subpass(vk::SUBPASS_EXTERNAL)
-            .src_stage_mask(vk::PipelineStageFlags::COLOR_ATTACHMENT_OUTPUT)
+            .src_stage_mask(vk::PipelineStageFlags::COLOR_ATTACHMENT_OUTPUT | vk::PipelineStageFlags::LATE_FRAGMENT_TESTS)
             .dst_stage_mask(vk::PipelineStageFlags::FRAGMENT_SHADER)
-            .src_access_mask(vk::AccessFlags::COLOR_ATTACHMENT_WRITE)
+            .src_access_mask(vk::AccessFlags::COLOR_ATTACHMENT_WRITE | vk::AccessFlags::DEPTH_STENCIL_ATTACHMENT_WRITE)
             .dst_access_mask(vk::AccessFlags::SHADER_READ),
     ];
     let info = vk::RenderPassCreateInfo::default()

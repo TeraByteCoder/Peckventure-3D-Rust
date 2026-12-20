@@ -7,7 +7,7 @@ use crate::engine::Color;
 use crate::game::physics::{free_at, move_entity, PhysBody};
 use crate::game::{DeathCause, DelayedAction, DelayedEvent, GameState};
 use crate::gfx::models::{build_boss, BoxInstance, Model, SunInfo};
-use crate::world::{World, WX, WY, WZ};
+use crate::world::{World, WY};
 use glam::{EulerRot, Mat4, Vec3};
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -389,9 +389,9 @@ pub fn update_boss(gs: &mut GameState, world: &mut World, dt: f32) {
                     let turn = if b.state == BossState::Lunge { 0.08 } else { 0.05 };
                     b.dir = b.dir.lerp(want, turn).normalize_or_zero();
                     let v = if b.state == BossState::Lunge { 0.22 } else { 0.12 } * sp;
-                    b.segs[0][0] = (b.segs[0][0] + b.dir.x * v).clamp(2.0, WX as f32 - 3.0);
+                    b.segs[0][0] += b.dir.x * v;
                     b.segs[0][1] = (b.segs[0][1] + b.dir.y * v).clamp(2.0, WY as f32 - 4.0);
-                    b.segs[0][2] = (b.segs[0][2] + b.dir.z * v).clamp(2.0, WZ as f32 - 3.0);
+                    b.segs[0][2] += b.dir.z * v;
                     if b.t % 3 == 0 {
                         let hx = b.segs[0][0].floor() as i32;
                         let hy = b.segs[0][1].floor() as i32;
@@ -406,7 +406,7 @@ pub fn update_boss(gs: &mut GameState, world: &mut World, dt: f32) {
                                     if !World::inside(nx, ny, nz) { continue; }
                                     let id = world.get(nx, ny, nz);
                                     if id != 0 && id != BlockId::Bedrock as u8 && (BLOCKS[id as usize].solid || id == BlockId::Water as u8) {
-                                        world.b[World::idx(nx as usize, ny as usize, nz as usize)] = 0;
+                                        world.set_raw_quiet(nx, ny, nz, 0);
                                         world.mark_dirty_block(nx, ny, nz);
                                         ate += 1;
                                     }

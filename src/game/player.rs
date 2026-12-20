@@ -43,6 +43,8 @@ pub fn new_player(world: &World) -> Player {
         last_cause: DeathCause::Fall,
         death_msg: String::new(),
         target: None,
+        flying: false,
+        fly_tap: 0,
         model,
     };
     p.inv[0] = Some(crate::game::Slot { id: ItemId::Larve, n: 4 });
@@ -209,16 +211,34 @@ pub fn player_update(gs: &mut GameState, world: &mut World, input: &Input, dt: f
         mx /= ml;
         mz /= ml;
     }
-    gs.player.swim = in_water(world, gs.player.x, gs.player.y, gs.player.z, gs.player.h);
+    gs.player.swim = !gs.player.flying && in_water(world, gs.player.x, gs.player.y, gs.player.z, gs.player.h);
     let jump_p = !ui_block && input.just_pressed(Key::Space);
     let jump_h = !ui_block && input.down(Key::Space);
     let want_w = !ui_block && input.down(Key::W);
 
+    // Debugmodus: Doppeltipp auf Leertaste schaltet den Flugmodus um (Minecraft-Stil)
+    if gs.player.fly_tap > 0 { gs.player.fly_tap -= 1; }
+    if !gs.debug_mode { gs.player.flying = false; }
+    if gs.debug_mode && jump_p {
+        if gs.player.fly_tap > 0 {
+            gs.player.flying = !gs.player.flying;
+            gs.player.vy = 0.0;
+            gs.player.cling = None;
+            gs.player.gliding = false;
+            gs.player.fly_tap = 0;
+            gs.sfx(Sfx::Flap);
+        } else {
+            gs.player.fly_tap = 18;
+        }
+    }
+
     // Festkrallen am Stamm versuchen
-    if gs.player.cling.is_none() && !gs.player.on_ground && gs.player.drum_t <= 0 {
-        try_cling(gs, world, mx, mz, want_w, false);
-    } else if gs.player.cling.is_none() && gs.player.on_ground && ml > 0.0 && want_w {
-        try_cling(gs, world, mx, mz, true, true);
+    if !gs.player.flying {
+        if gs.player.cling.is_none() && !gs.player.on_ground && gs.player.drum_t <= 0 {
+            try_cling(gs, world, mx, mz, want_w, false);
+        } else if gs.player.cling.is_none() && gs.player.on_ground && ml > 0.0 && want_w {
+            try_cling(gs, world, mx, mz, true, true);
+        }
     }
 
     if let Some(mut c) = gs.player.cling.take() {
@@ -312,6 +332,30 @@ pub fn player_update(gs: &mut GameState, world: &mut World, input: &Input, dt: f
             }
             gs.player.cling = Some(c);
         }
+    } else if gs.player.flying {
+        // Debug-Flugmodus: schweben, Space = hoch, Shift = runter, keine Schwerkraft
+        let spd = 7.0;
+        gs.player.vx = lerp(gs.player.vx, mx * spd, 0.2);
+        gs.player.vz = lerp(gs.player.vz, mz * spd, 0.2);
+        let mut lift = 0.0f32;
+        if !ui_block {
+            if input.down(Key::Space) { lift += 4.8; }
+            if input.shift() { lift -= 4.8; }
+        }
+        gs.player.vy = lerp(gs.player.vy, lift, 0.35);
+        gs.player.gliding = false;
+        gs.player.glide_streak = 0;
+        if ml > 0.1 { gs.player.yaw = mx.atan2(mz); }
+        gs.player.sta = (gs.player.sta + 0.6).min(w_def.sta);
+        let p = &mut gs.player;
+        let mut body = PhysBody {
+            x: &mut p.x, y: &mut p.y, z: &mut p.z,
+            vx: &mut p.vx, vy: &mut p.vy, vz: &mut p.vz,
+            hw: p.hw, h: p.h, step_up: p.step_up,
+            on_ground: &mut p.on_ground,
+            hit_x: &mut p.hit_x, hit_y: &mut p.hit_y, hit_z: &mut p.hit_z,
+        };
+        move_entity(world, &mut body, dt);
     } else {
         // Laufen, Springen, Flattern, Gleiten, Schwimmen
         let spd = if gs.player.on_ground { 3.4 } else if gs.player.gliding { 4.6 } else { 3.0 };
@@ -554,17 +598,17 @@ pub fn peck_block(gs: &mut GameState, world: &mut World, x: i32, y: i32, z: i32,
         gs.burst(fx, fy, fz, Color::hex("#ffe9a0"), 4, 2.0, 5.0, 0.95, 0.03, true, 22);
         return;
     }
-    let idx = World::idx(x as usize, y as usize, z as usize);
-    let dmg = world.dmg.get(&idx).copied().unwrap_or(0.0) + bk.pow;
+    let key = (x, y, z);
+    let dmg = world.dmg.get(&key).copied().unwrap_or(0.0) + bk.pow;
     let is_wood = def.wood || def.climb;
     gs.sfx(if is_wood { Sfx::PeckWood } else if def.hard >= 5.0 { Sfx::Clank } else { Sfx::Dig });
     let col = def.map_col.unwrap_or(Color::hex("#8a7a6a"));
     gs.burst(fx, fy, fz, col, 4, 2.2, 8.0, 0.95, 0.06, false, 24);
     if dmg >= def.hard {
-        world.dmg.remove(&idx);
+        world.dmg.remove(&key);
         break_block(gs, world, x, y, z, false);
     } else {
-        world.dmg.insert(idx, dmg);
+        world.dmg.insert(key, dmg);
     }
 }
 
@@ -613,7 +657,7 @@ fn fell_tree(gs: &mut GameState, world: &mut World, x: i32, y: i32, z: i32) {
         if !World::inside(cx, cy, cz) { continue; }
         let id = world.get(cx, cy, cz);
         if id == BlockId::Lootnest as u8 {
-            world.b[World::idx(cx as usize, cy as usize, cz as usize)] = 0;
+            world.set_raw_quiet(cx, cy, cz, 0);
             gs.loot_nest(cx, cy, cz);
             continue;
         }
@@ -635,7 +679,7 @@ fn fell_tree(gs: &mut GameState, world: &mut World, x: i32, y: i32, z: i32) {
     let mut seen_all = seen_w.clone();
     let mut lq: VecDeque<(i32, i32, i32, u8)> = VecDeque::new();
     for &(cx, cy, cz) in &wood_cells {
-        world.b[World::idx(cx as usize, cy as usize, cz as usize)] = 0;
+        world.set_raw_quiet(cx, cy, cz, 0);
         lq.push_back((cx, cy, cz, 0));
     }
     let wood = wood_cells.len() as u32;
@@ -649,12 +693,12 @@ fn fell_tree(gs: &mut GameState, world: &mut World, x: i32, y: i32, z: i32) {
             if !World::inside(nx, ny, nz) || !seen_all.insert((nx, ny, nz)) { continue; }
             let id = world.get(nx, ny, nz);
             if id == BlockId::Lootnest as u8 {
-                world.b[World::idx(nx as usize, ny as usize, nz as usize)] = 0;
+                world.set_raw_quiet(nx, ny, nz, 0);
                 gs.loot_nest(nx, ny, nz);
                 continue;
             }
             if BLOCKS[id as usize].rt != RT_LEAF || d >= 4 { continue; }
-            world.b[World::idx(nx as usize, ny as usize, nz as usize)] = 0;
+            world.set_raw_quiet(nx, ny, nz, 0);
             leaves += 1;
             if gs.rng.chance(0.06) {
                 let c = BLOCKS[id as usize].map_col.unwrap_or(Color::hex("#3f8a2e"));
@@ -811,7 +855,7 @@ fn tongue_update(gs: &mut GameState, world: &World) {
 }
 
 pub fn hurt_player(gs: &mut GameState, dmg: i32, src_xz: Option<(f32, f32)>, cause: DeathCause) {
-    if gs.player.dead || gs.player.iframes > 0 || gs.sleep_t > 0 { return; }
+    if gs.debug_mode || gs.player.dead || gs.player.iframes > 0 || gs.sleep_t > 0 { return; }
     let def = ARMORS[gs.player.armor].def as f32;
     let final_dmg = ((dmg as f32) * (1.0 - def / (def + 25.0))).round().max(1.0) as i32;
     gs.player.hp -= final_dmg;
@@ -918,8 +962,8 @@ pub fn emit_player_visual(
             p.model.set_rot("legR", -1.3, 0.0, 0.0);
             p.model.set_rot("wingL", 0.0, 0.0, 0.05);
             p.model.set_rot("wingR", 0.0, 0.0, -0.05);
-        } else if !p.on_ground && !p.swim {
-            if p.gliding {
+        } else if p.flying || (!p.on_ground && !p.swim) {
+            if p.gliding || p.flying {
                 p.model.set_rot("wingL", 0.0, 0.15, -1.35);
                 p.model.set_rot("wingR", 0.0, -0.15, 1.35);
                 p.model.set_rot("body", 0.15, 0.0, 0.0);

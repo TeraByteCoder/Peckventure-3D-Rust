@@ -5,6 +5,7 @@ use std::process::Command;
 const SHADERS: &[&str] = &[
     "terrain.vert",
     "terrain.frag",
+    "water.frag",
     "lod.vert",
     "lod.frag",
     "depth.vert",
@@ -16,6 +17,7 @@ const SHADERS: &[&str] = &[
     "sprite.vert",
     "sprite.frag",
     "fs_quad.vert",
+    "volumetric.frag",
     "bloom_bright.frag",
     "bloom_blur.frag",
     "composite.frag",

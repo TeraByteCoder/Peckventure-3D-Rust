@@ -10,7 +10,7 @@ use crate::engine::Color;
 use crate::game::{AimTarget, GameState, Overlay};
 use crate::gfx::VkRenderer;
 use crate::ui::{draw_icon, draw_panel, draw_slot_bg};
-use crate::world::{World, BIOMES, WX, WZ};
+use crate::world::{World, BIOMES, MAP_SPAN};
 use glam::{Mat4, Vec4};
 
 pub struct HudPerf {
@@ -66,19 +66,24 @@ pub fn draw_hud(
     }
 
     // 3. Herzen + Ausdauer + Q/F (oben links)
-    let hearts = ((gs.player.maxhp + 19) / 20).max(1).min(12);
-    for i in 0..hearts {
-        let hx = 6.0 + i as f32 * 9.0;
-        let hy = 6.0;
-        let full = gs.player.hp >= (i + 1) * 20;
-        let half = !full && gs.player.hp > i * 20;
-        let uv_key = if full { "heart_full" } else if half { "heart_half" } else { "heart_empty" };
-        draw_icon(ui, icons, uv_key, hx, hy, 8.0);
+    if gs.debug_mode {
+        let label = if gs.player.flying { "DEBUG · FLUG AN" } else { "DEBUG · UNVERWUNDBAR" };
+        ui.text(label, 6.0, 6.0, ui_col::GOLD, 1, 0, Some(ui_col::SHADOW));
+    } else {
+        let hearts = ((gs.player.maxhp + 19) / 20).max(1).min(12);
+        for i in 0..hearts {
+            let hx = 6.0 + i as f32 * 9.0;
+            let hy = 6.0;
+            let full = gs.player.hp >= (i + 1) * 20;
+            let half = !full && gs.player.hp > i * 20;
+            let uv_key = if full { "heart_full" } else if half { "heart_half" } else { "heart_empty" };
+            draw_icon(ui, icons, uv_key, hx, hy, 8.0);
+        }
+        let sta_max = WINGS[gs.player.wings].sta;
+        let sta_t = (gs.player.sta / sta_max.max(1.0)).clamp(0.0, 1.0);
+        ui.rect(6.0, 16.0, 74.0, 5.0, ui_col::WOOD0);
+        ui.rect(7.0, 17.0, 72.0 * sta_t, 3.0, Color::hex("#7fe0ff"));
     }
-    let sta_max = WINGS[gs.player.wings].sta;
-    let sta_t = (gs.player.sta / sta_max.max(1.0)).clamp(0.0, 1.0);
-    ui.rect(6.0, 16.0, 74.0, 5.0, ui_col::WOOD0);
-    ui.rect(7.0, 17.0, 72.0 * sta_t, 3.0, Color::hex("#7fe0ff"));
 
     let q_rdy = gs.player.tongue_cd <= 0;
     let f_rdy = gs.player.drum_cd <= 0;
@@ -112,8 +117,7 @@ pub fn draw_hud(
                     let def = &BLOCKS[*id as usize];
                     if !def.name.is_empty() {
                         ui.text(def.name, cx, cy + 9.0, ui_col::INK, 1, 1, Some(ui_col::SHADOW));
-                        let idx = World::idx(*x as usize, *y as usize, *z as usize);
-                        if let Some(&d) = world.dmg.get(&idx) {
+                        if let Some(&d) = world.dmg.get(&(*x, *y, *z)) {
                             let t = (d / def.hard.max(0.1)).clamp(0.0, 1.0);
                             ui.rect(cx - 18.0, cy + 18.0, 36.0, 4.0, ui_col::WOOD0);
                             ui.rect(cx - 17.0, cy + 19.0, 34.0 * t, 2.0, ui_col::GOLD);
@@ -159,14 +163,14 @@ pub fn draw_hud(
     let my = 6.0;
     draw_panel(ui, mx - 2.0, my - 2.0, ms + 4.0, ms + 4.0);
     let r_blocks = 56.0;
-    let u0 = ((gs.player.x - r_blocks) / WX as f32).clamp(0.0, 1.0);
-    let v0 = ((gs.player.z - r_blocks) / WZ as f32).clamp(0.0, 1.0);
-    let u1 = ((gs.player.x + r_blocks) / WX as f32).clamp(0.0, 1.0);
-    let v1 = ((gs.player.z + r_blocks) / WZ as f32).clamp(0.0, 1.0);
+    let u0 = 0.5 - r_blocks / MAP_SPAN;
+    let v0 = 0.5 - r_blocks / MAP_SPAN;
+    let u1 = 0.5 + r_blocks / MAP_SPAN;
+    let v1 = 0.5 + r_blocks / MAP_SPAN;
     ui.image_uv(UiTex::Map, mx, my, ms, ms, u0, v0, u1, v1, Color::WHITE);
     // Kuno Punkt (blau)
-    let kx = mx + ((gs.kuno.x / WX as f32 - u0) / (u1 - u0).max(1e-4)) * ms;
-    let kz = my + ((gs.kuno.z / WZ as f32 - v0) / (v1 - v0).max(1e-4)) * ms;
+    let kx = mx + (0.5 + (gs.kuno.x - gs.player.x) / MAP_SPAN - u0) / (u1 - u0).max(1e-4) * ms;
+    let kz = my + (0.5 + (gs.kuno.z - gs.player.z) / MAP_SPAN - v0) / (v1 - v0).max(1e-4) * ms;
     if kx >= mx && kx <= mx + ms && kz >= my && kz <= my + ms {
         ui.rect(kx - 1.5, kz - 1.5, 3.0, 3.0, Color::hex("#5ac8ff"));
     }

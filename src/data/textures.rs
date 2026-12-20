@@ -4,6 +4,9 @@ use crate::engine::Rng;
 use std::collections::HashMap;
 
 pub const TSZ: usize = 16;
+/// Auflösung der GPU-Textur-Array-Kacheln (64×64: normale Blöcke pixelgenau 4× hochskaliert,
+/// `pineleaf` nativ als luftiger 64×64-Nadelzweig mit echten Zweigen & einzelnen Nadeln).
+pub const GL_TSZ: usize = 64;
 
 #[derive(Clone)]
 pub struct Tex {
@@ -88,8 +91,10 @@ pub struct TextureAtlas {
     pub names: Vec<&'static str>,
     pub index: HashMap<&'static str, u8>,
     pub textures: Vec<Tex>,
-    /// RGBA8 Zeilen-gespiegelt für OpenGL `sampler2DArray`
+    /// RGBA8 Zeilen-gespiegelt für Vulkan `sampler2DArray` (SRGB)
     pub gl_data: Vec<u8>,
+    /// Auto-generierte Tangent-Space Normal- (RGB) & Roughness-Maps (A) im selben 64×64-Array (UNORM).
+    pub normal_data: Vec<u8>,
 }
 
 impl TextureAtlas {
@@ -166,7 +171,15 @@ impl TextureAtlas {
         };
         push("leaves", make_leaf(&mut r, leaf, leaf_l, leaf_d, None));
         let mut t = Tex::default();
-        for y in 0..16 { for x in 0..16 { if (x + y * 3) % 5 == 0 && r.chance(0.7) { continue; } t.set(x, y, mul(if r.chance(0.3) { mul(pineleaf, 0.7) } else { pineleaf }, r.range(0.85, 1.15)), 1.0); } }
+        // 16×16-Icon-Version als kleiner Nadelzweig mit Lücken
+        for y in 2..15 { t.set(7, y, rgb("#3b281c"), 1.0); }
+        for &(row, w) in &[(4, 2), (6, 4), (8, 5), (10, 6), (12, 5)] {
+            for k in 1..=w {
+                let c = if k == w { rgb("#3c7450") } else if k % 2 == 0 { pineleaf } else { mul(pineleaf, 0.72) };
+                t.set(7 - k, row - k / 3, c, 1.0);
+                t.set(8 + k, row - k / 3, c, 1.0);
+            }
+        }
         push("pineleaf", t);
         push("birchleaf", make_leaf(&mut r, birchleaf, rgb("#b0dc6a"), rgb("#6a9a34"), None));
         push("autumnleaf", make_leaf(&mut r, autumn, autumn_y, autumn_r, Some(rgb("#f0d060"))));
@@ -279,15 +292,35 @@ impl TextureAtlas {
         t.set(7, 5, rgb("#ffe9b0"), 1.0); t.set(8, 5, rgb("#ffd070"), 1.0); t.set(7, 4, rgb("#ffb040"), 1.0); t.set(8, 4, rgb("#ff8a2a"), 1.0); t.set(7, 3, rgb("#ff8a2a"), 1.0);
         push("torch", t);
 
-        // In GL-Array packen (Zeilen gespiegelt für OpenGL UV)
+        // In GL-Array packen (64×64, Zeilen gespiegelt für Vulkan/OpenGL UV).
+        // Normale Blöcke bleiben gestochen scharfe 16×16-Pixelart (4× nearest),
+        // `pineleaf` wird nativ als luftiger, verzweigter Nadelzweig gerendert!
         let n = textures.len();
-        let mut gl_data = vec![0u8; TSZ * TSZ * 4 * n];
+        let scale = GL_TSZ / TSZ;
+        let mut gl_data = vec![0u8; GL_TSZ * GL_TSZ * 4 * n];
+        let pine_idx = index.get("pineleaf").copied();
         for (i, tx) in textures.iter().enumerate() {
-            let off = i * TSZ * TSZ * 4;
-            for y in 0..TSZ {
-                for x in 0..TSZ {
-                    let src = ((TSZ - 1 - y) * TSZ + x) * 4;
-                    let dst = off + (y * TSZ + x) * 4;
+            let off = i * GL_TSZ * GL_TSZ * 4;
+            if Some(i as u8) == pine_idx {
+                let bough = build_pine_bough_64(seed_bough());
+                for y in 0..GL_TSZ {
+                    for x in 0..GL_TSZ {
+                        let src = ((GL_TSZ - 1 - y) * GL_TSZ + x) * 4;
+                        let dst = off + (y * GL_TSZ + x) * 4;
+                        gl_data[dst] = bough[src];
+                        gl_data[dst + 1] = bough[src + 1];
+                        gl_data[dst + 2] = bough[src + 2];
+                        gl_data[dst + 3] = bough[src + 3];
+                    }
+                }
+                continue;
+            }
+            for y in 0..GL_TSZ {
+                let sy = (GL_TSZ - 1 - y) / scale;
+                for x in 0..GL_TSZ {
+                    let sx = x / scale;
+                    let src = (sy * TSZ + sx) * 4;
+                    let dst = off + (y * GL_TSZ + x) * 4;
                     gl_data[dst] = tx.d[src].clamp(0.0, 255.0) as u8;
                     gl_data[dst + 1] = tx.d[src + 1].clamp(0.0, 255.0) as u8;
                     gl_data[dst + 2] = tx.d[src + 2].clamp(0.0, 255.0) as u8;
@@ -296,6 +329,197 @@ impl TextureAtlas {
             }
         }
 
-        Self { names, index, textures, gl_data }
+        // Auto-generierte 64×64 Tangent-Space Normal- (RGB) & Roughness-Maps (A) aus Albedo-Luminanz (Sobel)
+        let mut normal_data = vec![0u8; GL_TSZ * GL_TSZ * 4 * n];
+        for (i, &name) in names.iter().enumerate() {
+            let off = i * GL_TSZ * GL_TSZ * 4;
+            let (strength, rough_u8): (f32, u8) = match name {
+                "water" => (0.0, 12),
+                "ice" => (0.7, 30),
+                "crystal" | "amber" => (2.4, 58),
+                "iron" => (2.2, 118),
+                "mud" | "clay" => (1.8, 112),
+                "stone" | "deeprock" | "gravel" | "bedrock" => (2.6, 168),
+                "oak_side" | "pine_side" | "birch_side" | "rot_side" | "plank" => (2.8, 198),
+                "pineleaf" | "leaves" | "birchleaf" | "autumnleaf" | "fern" | "tallgrass" | "bush" | "flower" => (1.15, 142),
+                "snow" | "snow_side" => (0.9, 175),
+                _ => (1.7, 185),
+            };
+            let sample_lum = |x: i32, y: i32, fallback: f32| -> f32 {
+                let xx = x.rem_euclid(GL_TSZ as i32) as usize;
+                let yy = y.rem_euclid(GL_TSZ as i32) as usize;
+                let k = off + (yy * GL_TSZ + xx) * 4;
+                if gl_data[k + 3] < 128 {
+                    fallback
+                } else {
+                    (gl_data[k] as f32 * 0.299 + gl_data[k + 1] as f32 * 0.587 + gl_data[k + 2] as f32 * 0.114) * (1.0 / 255.0)
+                }
+            };
+            for y in 0..GL_TSZ {
+                for x in 0..GL_TSZ {
+                    let dst = off + (y * GL_TSZ + x) * 4;
+                    let (nx, ny, nz) = if strength <= 0.001 {
+                        (0.0f32, 0.0f32, 1.0f32)
+                    } else {
+                        let c_lum = (gl_data[dst] as f32 * 0.299 + gl_data[dst + 1] as f32 * 0.587 + gl_data[dst + 2] as f32 * 0.114) * (1.0 / 255.0);
+                        let xi = x as i32;
+                        let yi = y as i32;
+                        let tl = sample_lum(xi - 1, yi - 1, c_lum);
+                        let tc = sample_lum(xi,     yi - 1, c_lum);
+                        let tr = sample_lum(xi + 1, yi - 1, c_lum);
+                        let ml = sample_lum(xi - 1, yi,     c_lum);
+                        let mr = sample_lum(xi + 1, yi,     c_lum);
+                        let bl = sample_lum(xi - 1, yi + 1, c_lum);
+                        let bc = sample_lum(xi,     yi + 1, c_lum);
+                        let br = sample_lum(xi + 1, yi + 1, c_lum);
+                        let dx = (tr + 2.0 * mr + br) - (tl + 2.0 * ml + bl);
+                        let dy = (bl + 2.0 * bc + br) - (tl + 2.0 * tc + tr);
+                        let v = [-dx * strength, -dy * strength, 1.0];
+                        let len = (v[0] * v[0] + v[1] * v[1] + v[2] * v[2]).sqrt().max(0.0001);
+                        (v[0] / len, v[1] / len, v[2] / len)
+                    };
+                    normal_data[dst] = ((nx * 0.5 + 0.5) * 255.0).round().clamp(0.0, 255.0) as u8;
+                    normal_data[dst + 1] = ((ny * 0.5 + 0.5) * 255.0).round().clamp(0.0, 255.0) as u8;
+                    normal_data[dst + 2] = ((nz * 0.5 + 0.5) * 255.0).round().clamp(0.0, 255.0) as u8;
+                    normal_data[dst + 3] = rough_u8;
+                }
+            }
+        }
+
+        Self { names, index, textures, gl_data, normal_data }
     }
+}
+
+#[inline]
+fn seed_bough() -> u32 {
+    0x7A16_4B0F
+}
+
+/// Erzeugt eine luftige 64×64 RGBA8-Textur eines verzweigten Taiga-Fichten-/Tannenzweigs
+/// mit dunklem Holzzweig, seitlichen Nebentrieben, einzelnen Nadeln und ~55 % transparenten Lücken.
+fn build_pine_bough_64(seed: u32) -> Vec<u8> {
+    let mut r = Rng::new(seed);
+    let mut buf = vec![0u8; GL_TSZ * GL_TSZ * 4];
+    let put_px = |buf: &mut [u8], x: i32, y: i32, c: [f32; 3], a: u8| {
+        if x < 0 || x >= GL_TSZ as i32 || y < 0 || y >= GL_TSZ as i32 {
+            return;
+        }
+        let k = (y as usize * GL_TSZ + x as usize) * 4;
+        buf[k] = c[0].clamp(0.0, 255.0) as u8;
+        buf[k + 1] = c[1].clamp(0.0, 255.0) as u8;
+        buf[k + 2] = c[2].clamp(0.0, 255.0) as u8;
+        buf[k + 3] = a;
+    };
+    let draw_needle = |buf: &mut [u8], r: &mut Rng, x0: f32, y0: f32, ang: f32, len: f32, col_base: [f32; 3], col_tip: [f32; 3]| {
+        let steps = (len * 1.4).ceil().max(1.0) as i32;
+        let dx = ang.cos();
+        let dy = ang.sin();
+        let shade = r.range(0.84, 1.14);
+        for s in 0..=steps {
+            let t = s as f32 / steps as f32;
+            let px = (x0 + dx * len * t).round() as i32;
+            let py = (y0 + dy * len * t).round() as i32;
+            let c = mul(mix(col_base, col_tip, t), shade);
+            put_px(buf, px, py, c, 255);
+        }
+    };
+
+    let bark_d = rgb("#302016");
+    let bark_l = rgb("#4c3322");
+    let n_shadow = rgb("#162f23");
+    let n_deep = rgb("#1f4432");
+    let n_mid = rgb("#2b5d43");
+    let n_tip = rgb("#447d56");
+    let n_moss = rgb("#518d5d");
+
+    // 1. Mehrere gespreizte Haupttriebe pro Karte, damit sie aus jedem Winkel voll aber luftig wirkt
+    let stems: &[(f32, f32, f32, f32, f32)] = &[
+        // (start_x, start_y, end_x, end_y, width_scale)
+        (32.0, 61.0, 31.5, 4.0, 1.00),
+        (31.0, 54.0, 11.0, 26.0, 0.72),
+        (33.0, 52.0, 53.0, 24.0, 0.72),
+        (32.0, 38.0, 9.0, 17.0, 0.65),
+        (32.0, 36.0, 55.0, 15.0, 0.65),
+        (31.5, 22.0, 17.0, 7.0, 0.50),
+        (32.0, 21.0, 47.0, 6.0, 0.50),
+    ];
+
+    // Erst Nadeln zeichnen, dann feinen Holzzweig darüber legen
+    for &(sx, sy, ex, ey, wscale) in stems {
+        let vx = ex - sx;
+        let vy = ey - sy;
+        let seg_len = vx.hypot(vy);
+        let dir_ang = vy.atan2(vx);
+        let count = (seg_len * 0.85) as i32;
+        for i in 1..count {
+            let t = i as f32 / count as f32;
+            let bx = sx + vx * t;
+            let by = sy + vy * t;
+            // Seitliche Nadelbüschel in zwei leicht versetzten Winkeln
+            for side in [-1.0f32, 1.0f32] {
+                if r.chance(0.14) { continue; }
+                let splay = r.range(0.58, 1.12);
+                let ang = dir_ang + side * splay;
+                let nlen = (5.0 + (1.0 - t * 0.55) * 4.5) * wscale * r.range(0.75, 1.18);
+                let base_c = if t < 0.25 || r.chance(0.32) { n_shadow } else { n_deep };
+                let tip_c = if r.chance(0.28) { n_moss } else if t > 0.65 { n_tip } else { n_mid };
+                draw_needle(&mut buf, &mut r, bx, by, ang, nlen, base_c, tip_c);
+            }
+            // Gelegentliche innere Kreuznadeln für Tiefe
+            if r.chance(0.28) {
+                let ang = dir_ang + r.range(-0.42, 0.42);
+                let nlen = (4.0 + (1.0 - t * 0.4) * 3.0) * wscale;
+                draw_needle(&mut buf, &mut r, bx, by, ang, nlen, n_deep, n_tip);
+            }
+        }
+        // Kleine Nebentriebe an den längeren Armen
+        if wscale >= 0.7 {
+            for &bt in &[0.32f32, 0.56, 0.76] {
+                for side in [-1.0f32, 1.0f32] {
+                    let bx = sx + vx * bt;
+                    let by = sy + vy * bt;
+                    let sub_ang = dir_ang + side * r.range(0.62, 0.96);
+                    let sub_len = (1.0 - bt * 0.45) * 11.5 * wscale;
+                    let sub_n = (sub_len * 0.9) as i32;
+                    for j in 1..=sub_n {
+                        let st = j as f32 / sub_n.max(1) as f32;
+                        let px = bx + sub_ang.cos() * sub_len * st;
+                        let py = by + sub_ang.sin() * sub_len * st;
+                        for ns in [-1.0f32, 1.0f32] {
+                            let na = sub_ang + ns * r.range(0.55, 1.0);
+                            let nl = (3.4 + (1.0 - st) * 3.0) * r.range(0.8, 1.15);
+                            let tip_c = if st > 0.65 { n_moss } else { n_tip };
+                            draw_needle(&mut buf, &mut r, px, py, na, nl, n_deep, tip_c);
+                        }
+                    }
+                    // Feine Rinde des Nebentriebs
+                    let bs = sub_len.ceil() as i32;
+                    for j in 0..bs {
+                        let px = (bx + sub_ang.cos() * j as f32).round() as i32;
+                        let py = (by + sub_ang.sin() * j as f32).round() as i32;
+                        put_px(&mut buf, px, py, bark_d, 255);
+                    }
+                }
+            }
+        }
+    }
+
+    // 2. Deutlich sichtbare dunkle Holzzweig-Achsen (Hauptstamm + Seitenäste)
+    for &(sx, sy, ex, ey, wscale) in stems {
+        let vx = ex - sx;
+        let vy = ey - sy;
+        let steps = vx.hypot(vy).ceil() as i32;
+        for i in 0..=steps {
+            let t = i as f32 / steps.max(1) as f32;
+            let px = (sx + vx * t).round() as i32;
+            let py = (sy + vy * t).round() as i32;
+            let col = if i % 3 == 0 { bark_l } else { bark_d };
+            put_px(&mut buf, px, py, col, 255);
+            if wscale >= 0.95 && t < 0.62 {
+                put_px(&mut buf, px + 1, py, bark_d, 255);
+            }
+        }
+    }
+
+    buf
 }

@@ -1,296 +1,489 @@
-//! Voxy-ähnliche, grob generierte Fern-LOD-Ringe (bis ~3.168 Blöcke Sichtweite!).
-//!
-//! - Speichert KEINE Voll-Voxel außerhalb der spielbaren 384×384-Insel.
-//! - Nutzt 4 konzentrische Mip-Ringe (`step = 8, 16, 32, 64`), parallel erzeugt.
-//! - Gesamtbedarf: ~8–11 MB VRAM für eine 6.336 × 6.336 Blöcke große Landschaft!
+//! Dynamische, spielerzentrierte Fern-LOD-Ringe um das geladene Chunk-Quadrat.
+//! Nutzt exakt dieselben deterministischen Terrain-Funktionen wie `world/terrain.rs`.
+//! Die Ringe sind fein aufgelöste, texturierte Höhenfelder mit Baum-Impostoren und
+//! Waldkronen-Flächen, damit sie am Chunk-Rand nahtlos wie echte Welt wirken.
 
-use crate::engine::{f2, hash2};
-use crate::world::{SEA, WX, WZ};
+use crate::data::blocks::BlockId;
+use crate::engine::{f2, hash2, Rng};
+use crate::world::mesher::TexLookup;
+use crate::world::terrain;
+use crate::world::{BIOMES, SEA, TreeKind};
 
 pub const LOD_FOG_FAR: f32 = 3072.0;
-const WATER_TOP_Y: f32 = SEA as f32 + 0.875; // 30.875: exakt bündig mit mesher.rs!
-const SKIRT_BOTTOM_Y: f32 = (SEA - 12) as f32;
+const WATER_TOP_Y: f32 = SEA as f32 + 0.875;
+const STEPS: [i32; 6] = [2, 4, 8, 16, 32, 64];
+const BANDS: [i32; 6] = [64, 128, 256, 512, 1024, 1280];
+const TREE_MAX_STEP: i32 = 8;
+const CANOPY_MIN_STEP: i32 = 16;
 
-/// Kompaktes 16-Byte-LOD-Vertex-Format.
+/// Kompaktes 20-Byte-LOD-Vertex-Format.
 #[repr(C)]
 #[derive(Clone, Copy, Debug)]
 pub struct LodVert {
     pub pos: [f32; 3],
-    /// `[r, g, b, shade]` in sRGB 0..=255 (im Shader → linear).
+    /// R = Seiten-Textur-Layer, A = Shade (nur Bäume/Kronen relevant).
     pub col: [u8; 4],
+    /// Textur-Array-Layer (Oberseite).
+    pub layer: u8,
+    /// `1` = Wasser (Transparenz/Fresnel), `2` = Baum, `4` = Kronenfläche.
+    pub flags: u8,
+    pub _pad: [u8; 2],
 }
 
 pub struct LodMesh {
     pub verts: Vec<LodVert>,
+    /// Erst opake Indizes, danach Wasser-Indizes (für getrennte Draw-Passes).
     pub indices: Vec<u32>,
+    pub opaque_idx_count: u32,
     pub cell_count: usize,
 }
 
 #[derive(Clone, Copy)]
-struct LodCell {
-    top_y: f32,
-    top_col: [u8; 3],
-    side_col: [u8; 3],
-    is_water: bool,
-}
-
 struct RingSpec {
     step: i32,
-    /// Innerer Ausschnitt `[x0, z0, x1, z1]` (wird vom feineren Ring / der Spielwelt abgedeckt)
     in_box: [i32; 4],
-    /// Äußere Grenzen `[x0, z0, x1, z1]`
     out_box: [i32; 4],
 }
 
-const RINGS: [RingSpec; 4] = [
-    RingSpec { step: 8,  in_box: [0, 0, WX as i32, WZ as i32], out_box: [-288, -288, 672, 672] },
-    RingSpec { step: 16, in_box: [-288, -288, 672, 672],       out_box: [-800, -800, 1184, 1184] },
-    RingSpec { step: 32, in_box: [-800, -800, 1184, 1184],     out_box: [-1824, -1824, 2208, 2208] },
-    RingSpec { step: 64, in_box: [-1824, -1824, 2208, 2208],   out_box: [-2976, -2976, 3360, 3360] },
-];
-
-#[inline]
-fn smoothstep(e0: f32, e1: f32, x: f32) -> f32 {
-    let t = ((x - e0) / (e1 - e0)).clamp(0.0, 1.0);
-    t * t * (3.0 - 2.0 * t)
+struct RingMesh {
+    verts: Vec<LodVert>,
+    opaque: Vec<u32>,
+    water: Vec<u32>,
+    cells: usize,
 }
 
 #[inline]
-fn sample_cell(x: i32, z: i32, step: i32, seed: u32) -> LodCell {
-    let s = (seed % 10000) as i32;
-    let fx = x as f32 + step as f32 * 0.5;
-    let fz = z as f32 + step as f32 * 0.5;
+fn align_up(v: i32, a: i32) -> i32 {
+    let r = v.rem_euclid(a);
+    if r == 0 { v } else { v + (a - r) }
+}
 
-    // Abstand zum Rand der spielbaren 384×384-Insel
-    let dx_out = if fx < 0.0 { -fx } else if fx > WX as f32 { fx - WX as f32 } else { 0.0 };
-    let dz_out = if fz < 0.0 { -fz } else if fz > WZ as f32 { fz - WZ as f32 } else { 0.0 };
-    let d_out = (dx_out * dx_out + dz_out * dz_out).sqrt();
+#[inline]
+fn align_down(v: i32, a: i32) -> i32 {
+    let r = v.rem_euclid(a);
+    if r == 0 { v } else { v - r }
+}
 
-    // Gleiche Biome & Noise-Grundlage wie `world/gen.rs`
-    let bn = f2(fx / 140.0, fz / 140.0, s + 7, 2);
-    let bt = f2(fx / 90.0 + 50.0, fz / 90.0, s + 9, 2);
-    let b = if bn > 0.62 { 2usize }
-        else if bn < 0.36 { 3 }
-        else if bt > 0.6 { 1 }
-        else if bt < 0.38 { 4 }
-        else if f2(fx / 60.0, fz / 60.0, s + 13, 2) > 0.66 { 5 }
-        else { 0 };
-
-    let mut h = 38.0
-        + (f2(fx / 70.0, fz / 70.0, s, 4) - 0.5) * 26.0
-        + (f2(fx / 22.0, fz / 22.0, s + 3, 2) - 0.5) * 7.0;
-    if b == 2 {
-        h += 8.0 + (f2(fx / 40.0, fz / 40.0, s + 5, 2) - 0.45).max(0.0) * 52.0;
-    } else if b == 3 {
-        h = 31.0 + (h - 38.0) * 0.25;
+fn make_rings(hole_box: [i32; 4]) -> Vec<RingSpec> {
+    let mut rings = Vec::with_capacity(STEPS.len());
+    let mut inner = hole_box;
+    for k in 0..STEPS.len() {
+        let s = STEPS[k];
+        let grow = BANDS[k];
+        let align = if k + 1 < STEPS.len() { STEPS[k + 1] } else { s };
+        let outer = [
+            align_down(inner[0] - grow, align),
+            align_down(inner[1] - grow, align),
+            align_up(inner[2] + grow, align),
+            align_up(inner[3] + grow, align),
+        ];
+        rings.push(RingSpec { step: s, in_box: inner, out_box: outer });
+        inner = outer;
     }
+    rings
+}
 
-    // Großräumige ferne Bergketten & Meeresarme für eine dramatische 3000m-Kulisse
-    let macro_n = f2(fx / 520.0, fz / 520.0, s + 31, 3);
-    let ridge = (f2(fx / 260.0 + 17.0, fz / 260.0 - 11.0, s + 43, 2) - 0.46).max(0.0) * 160.0;
-    let continent = (macro_n - 0.48) * 95.0;
-    let dist_blend = smoothstep(32.0, 210.0, d_out);
-    let land_h = h + continent + ridge * smoothstep(0.45, 0.72, macro_n);
-    // Natürlicher Wasserkanal rund um die spielbare Insel (nahtloser Übergang zum Inselrand!)
-    let mut final_h = (SEA as f32 - 8.0) * (1.0 - dist_blend) + land_h * dist_blend;
-
-    let rv = hash2(x.div_euclid(step), z.div_euclid(step), s + 77);
-    let hi = final_h.round();
-
-    if hi < SEA as f32 {
-        let icy = b == 2 && d_out > 90.0 && rv > 0.35;
-        return LodCell {
-            top_y: WATER_TOP_Y,
-            top_col: if icy { [168, 216, 240] } else { [54, 114, 186] },
-            side_col: [44, 92, 152],
-            is_water: !icy,
-        };
+#[inline]
+fn leaf_block(kind: TreeKind) -> Option<BlockId> {
+    match kind {
+        TreeKind::Oak => Some(BlockId::Leaves),
+        TreeKind::Birch => Some(BlockId::Birchleaf),
+        TreeKind::Pine => Some(BlockId::Pineleaf),
+        TreeKind::Autumn => Some(BlockId::Autumnleaf),
+        TreeKind::Dead => None,
     }
+}
 
-    // Dichte-gedämpfte Baumkronen-Struktur auf bewaldeten Hügeln
-    let is_beach = hi <= (SEA + 1) as f32 && b != 3;
-    let forest_patch = f2(fx / 36.0, fz / 36.0, s + 99, 2);
-    let has_canopy = !is_beach && hi < 78.0 && b != 5 && forest_patch > 0.44 && rv > 0.25;
-    if has_canopy && b != 3 {
-        final_h += 2.0 + (rv * 4.0);
+#[inline]
+fn forest_cover(seed: u32, x: i32, z: i32, b: usize, hi: i32, ground: u8) -> f32 {
+    if hi < SEA || !terrain::tree_ok_top(ground) {
+        return 0.0;
     }
+    if matches!(BIOMES[b].tree, TreeKind::Dead) {
+        return 0.0;
+    }
+    let s = terrain::noise_seed(seed);
+    let patch = f2(x as f32 / 30.0, z as f32 / 30.0, s + 99, 2);
+    let dens = BIOMES[b].trees * (0.6 + patch * 0.9);
+    (dens * 38.0).clamp(0.0, 1.0)
+}
 
-    let top_y = (final_h.round()).max(WATER_TOP_Y + 0.125);
-    let top_col = if is_beach {
-        [216, 200, 138] // Sand
-    } else if top_y > 92.0 || (b == 2 && top_y > 54.0) {
-        [232, 240, 248] // Schnee
-    } else if top_y > 76.0 {
-        // Hochgebirgsfels mit leichtem Schneeanflug
-        if rv > 0.55 { [176, 184, 194] } else { [112, 116, 126] }
-    } else if has_canopy {
-        match b {
-            0 => if rv > 0.65 { [63, 138, 46] } else { [78, 152, 52] },     // Eiche
-            1 => if rv > 0.5 { [140, 192, 74] } else { [108, 168, 60] },    // Birke
-            2 => [43, 94, 72],                                               // Kiefer
-            4 => if rv > 0.42 { [216, 116, 42] } else { [186, 102, 40] },   // Herbst
-            _ => [79, 122, 58],                                              // Moor
+#[inline]
+fn vtx(pos: [f32; 3], layer: u8, side: u8, flags: u8, shade: u8) -> LodVert {
+    LodVert { pos, col: [side, 255, 255, shade], layer, flags, _pad: [0; 2] }
+}
+
+fn add_box(
+    verts: &mut Vec<LodVert>,
+    idx: &mut Vec<u32>,
+    x0: f32,
+    y0: f32,
+    z0: f32,
+    x1: f32,
+    y1: f32,
+    z1: f32,
+    layer: u8,
+    flags: u8,
+    shade: u8,
+) {
+    if x1 <= x0 || y1 <= y0 || z1 <= z0 {
+        return;
+    }
+    let b = verts.len() as u32;
+    for pos in [
+        [x0, y0, z0],
+        [x0, y0, z1],
+        [x1, y0, z1],
+        [x1, y0, z0],
+        [x0, y1, z0],
+        [x0, y1, z1],
+        [x1, y1, z1],
+        [x1, y1, z0],
+    ] {
+        verts.push(vtx(pos, layer, layer, flags, shade));
+    }
+    const QUAD_INDICES: [u32; 30] = [
+        4, 5, 6, 4, 6, 7, // oben
+        2, 3, 7, 2, 7, 6, // +X
+        0, 1, 5, 0, 5, 4, // -X
+        1, 2, 6, 1, 6, 5, // +Z
+        3, 0, 4, 3, 4, 7, // -Z
+    ];
+    idx.extend(QUAD_INDICES.iter().map(|&i| b + i));
+}
+
+fn add_tree(
+    verts: &mut Vec<LodVert>,
+    idx: &mut Vec<u32>,
+    tx: f32,
+    base_y: f32,
+    tz: f32,
+    kind: TreeKind,
+    r: &mut Rng,
+    tex: &TexLookup,
+) {
+    let (trunk_id, leaf_id, h, big, canopy) = match kind {
+        TreeKind::Oak | TreeKind::Autumn => {
+            let big = r.chance(0.18);
+            let h = if big { 9 + r.usize(4) as i32 } else { 5 + r.usize(3) as i32 };
+            let leaf = if matches!(kind, TreeKind::Autumn) && r.chance(0.3) {
+                BlockId::Leaves
+            } else {
+                leaf_block(kind).unwrap()
+            };
+            (BlockId::Trunk, Some(leaf), h, big, if big { 4.2 } else { 2.8 })
         }
-    } else {
-        match b {
-            2 if top_y > 48.0 => [196, 208, 220],
-            3 => if rv > 0.5 { [79, 122, 58] } else { [78, 59, 44] },
-            4 => [118, 150, 56],
-            _ => [95, 168, 58],
+        TreeKind::Birch => (BlockId::Birch, Some(BlockId::Birchleaf), 6 + r.usize(3) as i32, false, 2.1),
+        TreeKind::Pine => (BlockId::Pine, Some(BlockId::Pineleaf), 30 + r.usize(21) as i32, true, 5.2),
+        TreeKind::Dead => (BlockId::Rotwood, None, 18 + r.usize(16) as i32, false, 0.0),
+    };
+    let hf = h as f32;
+    let trunk_layer = tex.layers[trunk_id as usize][1];
+    let tw = if big { 0.85 } else { 0.47 };
+
+    // Voxel-artiger Stamm als 4-seitiger Kasten statt dünner gekreuzter Quads.
+    add_box(
+        verts, idx,
+        tx - tw, base_y - 0.05, tz - tw,
+        tx + tw, base_y + hf, tz + tw,
+        trunk_layer, 2, 245,
+    );
+
+    let Some(leaf_id) = leaf_id else {
+        for a in 0..2 {
+            let dir = if r.chance(0.5) { 1.0 } else { -1.0 };
+            let by = base_y + hf - 2.0 - a as f32 * 2.0;
+            add_box(
+                verts, idx,
+                tx + dir * 0.45, by - 0.2, tz - 0.3,
+                tx + dir * 1.65, by + 0.55, tz + 0.3,
+                trunk_layer, 2, 245,
+            );
+            add_box(
+                verts, idx,
+                tx + dir * 1.55, by + 0.35, tz - 0.3,
+                tx + dir * 2.55, by + 1.1, tz + 0.3,
+                trunk_layer, 2, 250,
+            );
         }
+        return;
     };
-    let side_col = if is_beach {
-        [176, 160, 110]
-    } else if top_y > 76.0 {
-        [102, 106, 116] // Felswand
-    } else {
-        [112, 82, 58]   // Erde/Hangkante
-    };
+    let layer = tex.layers[leaf_id as usize][1];
 
-    LodCell { top_y, top_col, side_col, is_water: false }
-}
-
-#[inline]
-fn push_quad(verts: &mut Vec<LodVert>, indices: &mut Vec<u32>, p: [[f32; 3]; 4], col: [u8; 3], shade: u8) {
-    let base = verts.len() as u32;
-    let c = [col[0], col[1], col[2], shade];
-    for pos in p {
-        verts.push(LodVert { pos, col: c });
+    match kind {
+        TreeKind::Pine => {
+            add_box(
+                verts, idx,
+                tx - canopy, base_y + hf * 0.34, tz - canopy,
+                tx + canopy, base_y + hf * 0.62, tz + canopy,
+                layer, 2, 240,
+            );
+            let r2 = canopy * 0.74;
+            add_box(
+                verts, idx,
+                tx - r2, base_y + hf * 0.56, tz - r2,
+                tx + r2, base_y + hf * 0.84, tz + r2,
+                layer, 2, 248,
+            );
+            let r3 = canopy * 0.44;
+            add_box(
+                verts, idx,
+                tx - r3, base_y + hf * 0.78, tz - r3,
+                tx + r3, base_y + hf * 1.06, tz + r3,
+                layer, 2, 255,
+            );
+        }
+        TreeKind::Birch => {
+            let cy = base_y + hf - 1.0;
+            add_box(
+                verts, idx,
+                tx - canopy, cy - 2.4, tz - canopy,
+                tx + canopy, cy + 1.8, tz + canopy,
+                layer, 2, 245,
+            );
+            let r = canopy * 0.62;
+            add_box(
+                verts, idx,
+                tx - r, cy + 1.5, tz - r,
+                tx + r, cy + 3.2, tz + r,
+                layer, 2, 255,
+            );
+        }
+        TreeKind::Dead => {}
+        _ => {
+            let cy = base_y + hf;
+            let (lo, hi, top_lo, top_hi, top_r) = if big {
+                (2.6, 2.2, 1.8, 4.0, 2.4)
+            } else {
+                (2.2, 1.8, 1.6, 3.2, 1.7)
+            };
+            add_box(
+                verts, idx,
+                tx - canopy, cy - lo, tz - canopy,
+                tx + canopy, cy + hi, tz + canopy,
+                layer, 2, 245,
+            );
+            add_box(
+                verts, idx,
+                tx - top_r, cy + top_lo, tz - top_r,
+                tx + top_r, cy + top_hi, tz + top_r,
+                layer, 2, 255,
+            );
+        }
     }
-    indices.extend_from_slice(&[base, base + 1, base + 2, base, base + 2, base + 3]);
 }
 
-/// Erzeugt alle 4 Voxy-ähnlichen LOD-Ringe parallel (typisch ~8–15 ms auf 12 Threads).
-pub fn build_lod_mesh(seed: u32) -> LodMesh {
-    let ring_meshes: Vec<(Vec<LodVert>, Vec<u32>, usize)> = std::thread::scope(|sc| {
-        let handles: Vec<_> = RINGS
+/// Erzeugt alle dynamischen LOD-Ringe um `hole_box` (Chunk-aligntes Loch der echten Welt).
+pub fn build_lod_mesh(seed: u32, hole_box: [i32; 4], tex: &TexLookup) -> LodMesh {
+    let rings = make_rings(hole_box);
+    let ring_meshes: Vec<RingMesh> = std::thread::scope(|sc| {
+        let handles: Vec<_> = rings
             .iter()
             .map(|r| {
-                sc.spawn(move || {
-                    let s = r.step;
-                    let nx = ((r.out_box[2] - r.out_box[0]) / s) as usize;
-                    let nz = ((r.out_box[3] - r.out_box[1]) / s) as usize;
-                    let mut grid = Vec::with_capacity(nx * nz);
-                    let mut active = Vec::with_capacity(nx * nz);
-
-                    for gz in 0..nz {
-                        let z = r.out_box[1] + gz as i32 * s;
-                        for gx in 0..nx {
-                            let x = r.out_box[0] + gx as i32 * s;
-                            let inside_inner = x >= r.in_box[0]
-                                && x < r.in_box[2]
-                                && z >= r.in_box[1]
-                                && z < r.in_box[3];
-                            active.push(!inside_inner);
-                            if inside_inner {
-                                grid.push(LodCell { top_y: SKIRT_BOTTOM_Y, top_col: [0; 3], side_col: [0; 3], is_water: false });
-                            } else {
-                                grid.push(sample_cell(x, z, s, seed));
-                            }
-                        }
-                    }
-
-                    let mut verts = Vec::with_capacity(nx * nz * 8);
-                    let mut indices = Vec::with_capacity(nx * nz * 12);
-                    let mut cell_count = 0usize;
-                    let sf = s as f32;
-
-                    for gz in 0..nz {
-                        let z0 = (r.out_box[1] + gz as i32 * s) as f32;
-                        let z1 = z0 + sf;
-                        for gx in 0..nx {
-                            let idx = gz * nx + gx;
-                            if !active[idx] {
-                                continue;
-                            }
-                            cell_count += 1;
-                            let c = grid[idx];
-                            let x0 = (r.out_box[0] + gx as i32 * s) as f32;
-                            let x1 = x0 + sf;
-                            let y1 = c.top_y;
-
-                            // Obere Fläche (+Y, CCW)
-                            push_quad(
-                                &mut verts,
-                                &mut indices,
-                                [[x0, y1, z0], [x0, y1, z1], [x1, y1, z1], [x1, y1, z0]],
-                                c.top_col,
-                                255,
-                            );
-
-                            if c.is_water {
-                                continue;
-                            }
-
-                            let neighbor_y = |ngx: isize, ngz: isize| -> f32 {
-                                if ngx < 0 || ngz < 0 || ngx >= nx as isize || ngz >= nz as isize {
-                                    return SKIRT_BOTTOM_Y;
-                                }
-                                let ni = ngz as usize * nx + ngx as usize;
-                                if !active[ni] {
-                                    // Nahtlose Schürze zum feineren inneren Ring / zur Spielinsel
-                                    return SKIRT_BOTTOM_Y;
-                                }
-                                grid[ni].top_y
-                            };
-
-                            let ny_px = neighbor_y(gx as isize + 1, gz as isize);
-                            let ny_mx = neighbor_y(gx as isize - 1, gz as isize);
-                            let ny_pz = neighbor_y(gx as isize, gz as isize + 1);
-                            let ny_mz = neighbor_y(gx as isize, gz as isize - 1);
-
-                            let pick_side = |y0: f32| -> [u8; 3] {
-                                if y1 - y0 >= 6.0 { [102, 106, 116] } else { c.side_col }
-                            };
-
-                            if y1 > ny_px {
-                                push_quad(
-                                    &mut verts, &mut indices,
-                                    [[x1, ny_px, z1], [x1, ny_px, z0], [x1, y1, z0], [x1, y1, z1]],
-                                    pick_side(ny_px), 209,
-                                );
-                            }
-                            if y1 > ny_mx {
-                                push_quad(
-                                    &mut verts, &mut indices,
-                                    [[x0, ny_mx, z0], [x0, ny_mx, z1], [x0, y1, z1], [x0, y1, z0]],
-                                    pick_side(ny_mx), 209,
-                                );
-                            }
-                            if y1 > ny_pz {
-                                push_quad(
-                                    &mut verts, &mut indices,
-                                    [[x0, ny_pz, z1], [x1, ny_pz, z1], [x1, y1, z1], [x0, y1, z1]],
-                                    pick_side(ny_pz), 179,
-                                );
-                            }
-                            if y1 > ny_mz {
-                                push_quad(
-                                    &mut verts, &mut indices,
-                                    [[x1, ny_mz, z0], [x0, ny_mz, z0], [x0, y1, z0], [x1, y1, z0]],
-                                    pick_side(ny_mz), 179,
-                                );
-                            }
-                        }
-                    }
-
-                    (verts, indices, cell_count)
-                })
+                let r = *r;
+                sc.spawn(move || build_ring(r, seed, tex))
             })
             .collect();
         handles.into_iter().map(|h| h.join().unwrap()).collect()
     });
 
-    let total_v: usize = ring_meshes.iter().map(|m| m.0.len()).sum();
-    let total_i: usize = ring_meshes.iter().map(|m| m.1.len()).sum();
-    let total_c: usize = ring_meshes.iter().map(|m| m.2).sum();
+    let total_v: usize = ring_meshes.iter().map(|m| m.verts.len()).sum();
+    let total_op: usize = ring_meshes.iter().map(|m| m.opaque.len()).sum();
+    let total_wa: usize = ring_meshes.iter().map(|m| m.water.len()).sum();
+    let total_c: usize = ring_meshes.iter().map(|m| m.cells).sum();
     let mut verts = Vec::with_capacity(total_v);
-    let mut indices = Vec::with_capacity(total_i);
-    for (rv, ri, _) in ring_meshes {
-        let off = verts.len() as u32;
-        verts.extend_from_slice(&rv);
-        indices.extend(ri.into_iter().map(|i| i + off));
+    let mut indices = Vec::with_capacity(total_op + total_wa);
+    let mut offsets = Vec::with_capacity(ring_meshes.len());
+    for m in &ring_meshes {
+        offsets.push(verts.len() as u32);
+        verts.extend_from_slice(&m.verts);
+    }
+    for (m, off) in ring_meshes.iter().zip(offsets.iter()) {
+        indices.extend(m.opaque.iter().map(|&i| i + off));
+    }
+    let opaque_idx_count = indices.len() as u32;
+    for (m, off) in ring_meshes.iter().zip(offsets.iter()) {
+        indices.extend(m.water.iter().map(|&i| i + off));
+    }
+    LodMesh { verts, indices, opaque_idx_count, cell_count: total_c }
+}
+
+fn build_ring(r: RingSpec, seed: u32, tex: &TexLookup) -> RingMesh {
+    let s = r.step;
+    let sf = s as f32;
+    let s_noise = terrain::noise_seed(seed);
+    let nx = ((r.out_box[2] - r.out_box[0]) / s).max(0) as usize;
+    let nz = ((r.out_box[3] - r.out_box[1]) / s).max(0) as usize;
+    let nvx = nx + 1;
+    let nvz = nz + 1;
+
+    let mut active = vec![false; nx * nz];
+    let mut used = vec![false; nvx * nvz];
+    for gz in 0..nz {
+        let z = r.out_box[1] + gz as i32 * s;
+        for gx in 0..nx {
+            let x = r.out_box[0] + gx as i32 * s;
+            let inside = x >= r.in_box[0] && x < r.in_box[2] && z >= r.in_box[1] && z < r.in_box[3];
+            let ci = gz * nx + gx;
+            active[ci] = !inside;
+            if !inside {
+                used[gz * nvx + gx] = true;
+                used[gz * nvx + gx + 1] = true;
+                used[(gz + 1) * nvx + gx] = true;
+                used[(gz + 1) * nvx + gx + 1] = true;
+            }
+        }
     }
 
-    LodMesh { verts, indices, cell_count: total_c }
+    let mut ys = vec![0f32; nvx * nvz];
+    let mut lay = vec![0u8; nvx * nvz];
+    let mut side_lay = vec![0u8; nvx * nvz];
+    let mut biome_v = vec![0u8; nvx * nvz];
+    let mut hi_v = vec![0i32; nvx * nvz];
+    let use_canopy = s >= CANOPY_MIN_STEP;
+    let mut cover = vec![0f32; nvx * nvz];
+    let mut canopy_y = vec![0f32; nvx * nvz];
+    let mut canopy_lay = vec![0u8; nvx * nvz];
+
+    for vz in 0..nvz {
+        let wz = r.out_box[1] + vz as i32 * s;
+        for vx in 0..nvx {
+            let k = vz * nvx + vx;
+            if !used[k] { continue; }
+            let wx = r.out_box[0] + vx as i32 * s;
+            let b = terrain::biome_at(seed, wx, wz);
+            let hi = terrain::height_hi(seed, wx, wz);
+            let gid = terrain::ground_block_at(seed, wx, wz, b, hi);
+            ys[k] = hi as f32 + 1.0;
+            biome_v[k] = b as u8;
+            hi_v[k] = hi;
+            lay[k] = tex.layers[gid as usize][0];
+            side_lay[k] = tex.layers[gid as usize][1];
+            if use_canopy {
+                let cv = forest_cover(seed, wx, wz, b, hi, gid);
+                cover[k] = cv;
+                let bump = f2(wx as f32 / 11.0, wz as f32 / 11.0, s_noise + 55, 2);
+                canopy_y[k] = ys[k] + cv.powf(1.05) * (24.0 + bump * 20.0);
+                canopy_lay[k] = leaf_block(BIOMES[b].tree)
+                    .map(|id| tex.layers[id as usize][1])
+                    .unwrap_or(lay[k]);
+            }
+        }
+    }
+
+    let mut verts: Vec<LodVert> = Vec::new();
+    let mut opaque: Vec<u32> = Vec::new();
+    let mut water: Vec<u32> = Vec::new();
+    let mut vid = vec![u32::MAX; nvx * nvz];
+    for vz in 0..nvz {
+        let wz = r.out_box[1] + vz as i32 * s;
+        for vx in 0..nvx {
+            let k = vz * nvx + vx;
+            if !used[k] { continue; }
+            let wx = r.out_box[0] + vx as i32 * s;
+            vid[k] = verts.len() as u32;
+            verts.push(vtx([wx as f32, ys[k], wz as f32], lay[k], side_lay[k], 0, 255));
+        }
+    }
+    let mut cvid = vec![u32::MAX; nvx * nvz];
+    let mut cell_count = 0usize;
+
+    for gz in 0..nz {
+        let z = r.out_box[1] + gz as i32 * s;
+        for gx in 0..nx {
+            let ci = gz * nx + gx;
+            if !active[ci] { continue; }
+            let x = r.out_box[0] + gx as i32 * s;
+            cell_count += 1;
+
+            let ka = gz * nvx + gx;
+            let kb = (gz + 1) * nvx + gx;
+            let kc = (gz + 1) * nvx + gx + 1;
+            let kd = gz * nvx + gx + 1;
+            let (va, vb, vc, vd) = (vid[ka], vid[kb], vid[kc], vid[kd]);
+            opaque.extend_from_slice(&[va, vb, vc, va, vc, vd]);
+
+            let avg_y = (ys[ka] + ys[kb] + ys[kc] + ys[kd]) * 0.25;
+
+            // Wasser-/Eisoberfläche über untergetauchtem Terrain.
+            if avg_y < SEA as f32 + 1.0 {
+                let b = biome_v[ka] as usize;
+                let cx = x + s / 2;
+                let cz = z + s / 2;
+                let is_ice = b == 2 && hash2(cx.div_euclid(s.max(1)), cz.div_euclid(s.max(1)), s_noise + 77) > 0.35;
+                let layer = tex.layers[if is_ice { BlockId::Ice } else { BlockId::Water } as usize][0];
+                let flags = if is_ice { 0 } else { 1 };
+                let wb = verts.len() as u32;
+                let x0 = x as f32;
+                let x1 = (x + s) as f32;
+                let z0 = z as f32;
+                let z1 = (z + s) as f32;
+                verts.push(vtx([x0, WATER_TOP_Y, z0], layer, layer, flags, 255));
+                verts.push(vtx([x0, WATER_TOP_Y, z1], layer, layer, flags, 255));
+                verts.push(vtx([x1, WATER_TOP_Y, z1], layer, layer, flags, 255));
+                verts.push(vtx([x1, WATER_TOP_Y, z0], layer, layer, flags, 255));
+                water.extend_from_slice(&[wb, wb + 1, wb + 2, wb, wb + 2, wb + 3]);
+                continue;
+            }
+
+            // Ferne Waldkronen-Fläche (weich über `cover` angehoben).
+            if use_canopy {
+                let c_avg = (cover[ka] + cover[kb] + cover[kc] + cover[kd]) * 0.25;
+                if c_avg > 0.35 {
+                    let corners = [ka, kb, kc, kd];
+                    let mut cv = [0u32; 4];
+                    for (i, &k) in corners.iter().enumerate() {
+                        if cvid[k] == u32::MAX {
+                            let wx = r.out_box[0] + (k % nvx) as i32 * s;
+                            let wz = r.out_box[1] + (k / nvx) as i32 * s;
+                            cvid[k] = verts.len() as u32;
+                            verts.push(vtx(
+                                [wx as f32, canopy_y[k], wz as f32],
+                                canopy_lay[k], canopy_lay[k], 4, 255,
+                            ));
+                        }
+                        cv[i] = cvid[k];
+                    }
+                    opaque.extend_from_slice(&[cv[0], cv[1], cv[2], cv[0], cv[2], cv[3]]);
+                }
+            }
+
+            // Individuelle Baum-Impostoren in den nahen Ringen.
+            if s <= TREE_MAX_STEP && avg_y > SEA as f32 + 0.75 {
+                let cx = x + s / 2;
+                let cz = z + s / 2;
+                let b = terrain::biome_at(seed, cx, cz);
+                let hi_est = (avg_y.round() as i32 - 1).clamp(0, crate::world::WY as i32 - 1);
+                let top = terrain::ground_block_at(seed, cx, cz, b, hi_est);
+                if terrain::tree_ok_top(top) {
+                    let patch = f2(cx as f32 / 30.0, cz as f32 / 30.0, s_noise + 99, 2);
+                    let dens = (BIOMES[b].trees * (0.6 + patch * 0.9)).max(0.0);
+                    let expected = dens * (s * s) as f32;
+                    let hash_cell = seed
+                        ^ (x as u32).wrapping_mul(0x9E37_79B1)
+                        ^ (z as u32).wrapping_mul(0x85EB_CA77)
+                        ^ 0x51ED_270B;
+                    let mut r = Rng::new(hash_cell);
+                    let base_n = expected.floor() as usize;
+                    let count = (base_n + if r.chance(expected - base_n as f32) { 1 } else { 0 }).min(12);
+                    let kind = BIOMES[b].tree;
+                    let ia = ys[ka];
+                    let ib = ys[kb];
+                    let ic = ys[kc];
+                    let id = ys[kd];
+                    for _ in 0..count {
+                        let fx = r.range(0.08, 0.92);
+                        let fz = r.range(0.08, 0.92);
+                        let base_y = (ia * (1.0 - fx) + id * fx) * (1.0 - fz) + (ib * (1.0 - fx) + ic * fx) * fz;
+                        if base_y < SEA as f32 + 1.0 { continue; }
+                        let tx = x as f32 + fx * sf;
+                        let tz = z as f32 + fz * sf;
+                        add_tree(&mut verts, &mut opaque, tx, base_y, tz, kind, &mut r, tex);
+                    }
+                }
+            }
+        }
+    }
+
+    RingMesh { verts, opaque, water, cells: cell_count }
 }

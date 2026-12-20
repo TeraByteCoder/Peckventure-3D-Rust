@@ -5,7 +5,7 @@ use std::collections::HashSet;
 #[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
 pub enum Key {
     A, D, W, S, Q, F, E, I, M, V, C, T,
-    Space, Tab, Escape, Enter, F3,
+    Space, Tab, Escape, Enter, F3, F4,
     ShiftLeft, ShiftRight,
     Digit0, Digit1, Digit2, Digit3, Digit4, Digit5, Digit6, Digit7, Digit8, Digit9,
 }

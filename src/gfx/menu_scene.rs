@@ -6,7 +6,7 @@ use crate::data::blocks::BlockId;
 use crate::engine::{Color, Rng};
 use crate::gfx::models::{build_woodpecker, BoxInstance, Model};
 use crate::gfx::{SceneParams, VkRenderer};
-use crate::world::{World, SEA, WX, WY, WZ};
+use crate::world::{World, SEA, WY};
 use glam::{EulerRot, Mat4, Vec3};
 
 pub const MENU_SEED: &str = "peckventure";
@@ -14,9 +14,6 @@ pub const MENU_SEED: &str = "peckventure";
 const FLY_SPEED: f32 = 5.0;
 const CAM_HEIGHT: f32 = 10.0;
 const LOOK_AHEAD: f32 = 26.0;
-const Z_MIN: f32 = 88.0;
-const Z_MAX: f32 = 272.0;
-const FADE_DIST: f32 = 6.0;
 
 struct MenuLeaf {
     pos: Vec3,
@@ -43,15 +40,13 @@ pub struct MenuScene {
 
 impl MenuScene {
     pub fn new() -> Self {
-        let fx = WX as f32 * 0.5;
-        let fz = WZ as f32 * 0.5;
         Self {
             bird: build_woodpecker("#1c1a22", "#5a5560"),
             bird_pos: None,
             bird_yaw: std::f32::consts::PI,
             leaves: Vec::new(),
-            fly_x: fx,
-            fly_z: fz,
+            fly_x: 0.5,
+            fly_z: -30.0,
             cam_y: 48.0,
             look_y: 45.0,
             fade: 0.0,
@@ -77,8 +72,8 @@ impl MenuScene {
         let sy = world.spawn[1];
         let sz = world.spawn[2];
 
-        self.fly_x = (sx as f32 + 0.5).clamp(96.0, WX as f32 - 96.0);
-        self.fly_z = (sz as f32 - 60.0).clamp(Z_MIN, Z_MAX - 80.0);
+        self.fly_x = sx as f32 + 0.5;
+        self.fly_z = sz as f32 - 30.0;
         self.cam_y = smooth_ground_y(world, self.fly_x, self.fly_z) + CAM_HEIGHT;
         self.look_y = smooth_ground_y(world, self.fly_x, self.fly_z + LOOK_AHEAD) + 6.5;
 
@@ -94,9 +89,10 @@ impl MenuScene {
         ];
         'search: for y in (sy - 4).max(1)..(sy + 14).min(WY as i32 - 1) {
             let id = world.get(tx, y, tz);
-            if id == BlockId::Trunk as u8 || id == BlockId::Rotwood as u8 {
+            if id == BlockId::Trunk as u8 || id == BlockId::Pine as u8 || id == BlockId::Rotwood as u8 {
                 let by = y + 2;
                 let check_y = if world.get(tx, by, tz) == BlockId::Trunk as u8
+                    || world.get(tx, by, tz) == BlockId::Pine as u8
                     || world.get(tx, by, tz) == BlockId::Rotwood as u8
                 {
                     by
@@ -117,8 +113,8 @@ impl MenuScene {
 
         // Fallende Blätter um den Kamerabereich anlegen
         let mut r = Rng::new(world.seed ^ 0xA5A5_1337);
-        let c_leaf = Color::hex("#3f8a2e").to_linear_vec3();
-        let c_aut = Color::hex("#d8742a").to_linear_vec3();
+        let c_leaf = Color::hex("#2b5e48").to_linear_vec3();
+        let c_aut = Color::hex("#3b5239").to_linear_vec3();
         self.leaves.clear();
         for _ in 0..40 {
             let c = if r.chance(0.5) { c_aut } else { c_leaf };
@@ -149,11 +145,11 @@ impl MenuScene {
         win_h: i32,
     ) -> SceneParams {
         self.t += dt;
-        renderer.set_time(0.71, 0.0); // Goldene Abendstimmung mit schönem Seitenlicht bei +Z
+        renderer.set_time(0.70, 0.0); // Tiefstehende Abend-/Morgensonne für echte God Rays durch die Riesen-Taiga!
         renderer.box_opaque.clear();
         renderer.box_trans.clear();
         renderer.sprites.clear();
-        renderer.push_clouds();
+        renderer.push_clouds(self.fly_x, self.fly_z);
 
         if self.world_ready {
             if self.waiting_chunks {
@@ -162,23 +158,8 @@ impl MenuScene {
                 }
             } else {
                 self.fly_z += FLY_SPEED * dt;
-                if self.fly_z >= Z_MAX {
-                    // Sauberer Loop innerhalb der Inselgrenzen (Fade deckt den kurzen Chunk-Wechsel ab)
-                    self.fly_z = Z_MIN;
-                    self.cam_y = smooth_ground_y(world, self.fly_x, self.fly_z) + CAM_HEIGHT;
-                    self.look_y = smooth_ground_y(world, self.fly_x, self.fly_z + LOOK_AHEAD) + 6.5;
-                    for lf in &mut self.leaves {
-                        lf.pos.z = self.fly_z + (lf.ph * 5.0).sin().abs() * 28.0;
-                        lf.pos.y = self.cam_y + (lf.ph * 3.0).cos() * 6.0;
-                    }
-                    self.fade = 1.0;
-                    self.waiting_chunks = true;
-                } else if self.fly_z >= Z_MAX - FADE_DIST {
-                    self.fade = ((self.fly_z - (Z_MAX - FADE_DIST)) / FADE_DIST).clamp(0.0, 1.0);
-                } else {
-                    self.fade = (self.fade - dt * 1.4).max(0.0);
-                }
             }
+            self.fade = (self.fade - dt * 1.4).max(0.0);
 
             // Weich 10 Blöcke über dem Gelände (ohne Baumkronen) bleiben
             let ground_here = ground_y(world, self.fly_x.floor() as i32, self.fly_z.floor() as i32);
@@ -269,9 +250,7 @@ impl MenuScene {
 
 #[inline]
 fn ground_y(world: &World, x: i32, z: i32) -> f32 {
-    let sx = x.clamp(0, WX as i32 - 1);
-    let sz = z.clamp(0, WZ as i32 - 1);
-    world.surface_y(sx, sz).max(SEA) as f32
+    world.surface_y(x, z).max(SEA) as f32
 }
 
 fn smooth_ground_y(world: &World, cx: f32, cz: f32) -> f32 {

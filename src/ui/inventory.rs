@@ -9,7 +9,7 @@ use crate::engine::vk_ui::{UiTex, VkUi};
 use crate::engine::{Color, Input};
 use crate::game::{GameState, Overlay};
 use crate::ui::{draw_button, draw_icon, draw_panel, draw_slot_bg};
-use crate::world::{WX, WZ};
+use crate::world::MAP_SPAN;
 
 pub fn draw_inventory(ui: &mut VkUi, input: &Input, icons: &IconAtlas, gs: &mut GameState) {
     let vw = ui.vw;
@@ -155,16 +155,14 @@ pub fn draw_map(ui: &mut VkUi, input: &Input, gs: &mut GameState) {
         gs.map_zoom = (gs.map_zoom + if input.wheel > 0 { 0.25 } else { -0.25 }).clamp(1.0, 5.0);
     }
     let span = 1.0 / gs.map_zoom;
-    let cx = (gs.player.x / WX as f32).clamp(span * 0.5, 1.0 - span * 0.5);
-    let cz = (gs.player.z / WZ as f32).clamp(span * 0.5, 1.0 - span * 0.5);
-    let u0 = cx - span * 0.5;
-    let v0 = cz - span * 0.5;
+    let u0 = 0.5 - span * 0.5;
+    let v0 = 0.5 - span * 0.5;
     ui.image_uv(UiTex::Map, mx, my, sz, sz, u0, v0, u0 + span, v0 + span, Color::WHITE);
-    let px = mx + ((gs.player.x / WX as f32 - u0) / span) * sz;
-    let pz = my + ((gs.player.z / WZ as f32 - v0) / span) * sz;
+    let px = mx + 0.5 * sz;
+    let pz = my + 0.5 * sz;
     ui.rect(px - 2.0, pz - 2.0, 4.0, 4.0, ui_col::GOLD);
-    let kx = mx + ((gs.kuno.x / WX as f32 - u0) / span) * sz;
-    let kz = my + ((gs.kuno.z / WZ as f32 - v0) / span) * sz;
+    let kx = mx + (0.5 + (gs.kuno.x - gs.player.x) / MAP_SPAN - u0) / span * sz;
+    let kz = my + (0.5 + (gs.kuno.z - gs.player.z) / MAP_SPAN - v0) / span * sz;
     if kx >= mx && kx <= mx + sz && kz >= my && kz <= my + sz {
         ui.rect(kx - 2.0, kz - 2.0, 4.0, 4.0, Color::hex("#5ac8ff"));
     }

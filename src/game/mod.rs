@@ -112,7 +112,7 @@ impl Default for GameSettings {
             rd: 96.0,
             res: 1.0,
             bloom: true,
-            shadows: false,
+            shadows: true,
             auto_res: true,
             show_fps: false,
             shake: true,
@@ -229,6 +229,8 @@ pub struct Player {
     pub last_cause: DeathCause,
     pub death_msg: String,
     pub target: Option<AimTarget>,
+    pub flying: bool,
+    pub fly_tap: i32,
     pub model: Model,
 }
 
@@ -384,6 +386,7 @@ pub struct GameState {
     pub map_oz: f32,
     pub save_toast_t: i32,
     pub world_need_sync: bool,
+    pub debug_mode: bool,
 }
 
 impl GameState {
@@ -435,6 +438,7 @@ impl GameState {
             map_oz: 0.0,
             save_toast_t: 0,
             world_need_sync: false,
+            debug_mode: false,
         };
         s.cam.cx = s.player.x;
         s.cam.cy = s.player.y + 0.5;

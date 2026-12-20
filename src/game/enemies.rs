@@ -321,8 +321,8 @@ pub fn update_enemies(gs: &mut GameState, world: &World, dt: f32) {
 fn try_spawn_random(gs: &mut GameState, world: &World) {
     let a = gs.rng.range(0.0, std::f32::consts::TAU);
     let rad = gs.rng.range(16.0, 34.0);
-    let sx = (gs.player.x + a.cos() * rad).clamp(4.0, crate::world::WX as f32 - 5.0);
-    let sz = (gs.player.z + a.sin() * rad).clamp(4.0, crate::world::WZ as f32 - 5.0);
+    let sx = gs.player.x + a.cos() * rad;
+    let sz = gs.player.z + a.sin() * rad;
     let surf = world.surface_y(sx.floor() as i32, sz.floor() as i32);
     let under = gs.player.y < surf as f32 - 6.0;
     let night = gs.is_night();

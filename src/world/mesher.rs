@@ -7,7 +7,7 @@
 //! - Kreuzpflanzen (`RT_CROSS`), Fackeln (`RT_TORCH`) und Plattformen (`RT_PLAT`) nutzen exakte UVs (`flags |= 8`).
 
 use crate::data::blocks::{BlockId, BLOCKS, RT_CROSS, RT_CUBE, RT_LEAF, RT_PLAT, RT_TORCH, RT_WATER};
-use crate::world::{World, CS, WX, WY};
+use crate::world::{World, CS};
 
 const AO_LUT: [u8; 4] = [107, 158, 204, 255]; // [0.42, 0.62, 0.80, 1.0] * 255
 const SHADE_LUT: [u8; 6] = [209, 209, 255, 140, 179, 179]; // +X -X +Y -Y +Z -Z
@@ -52,9 +52,9 @@ impl MeshData {
 }
 
 pub struct SectionMesh {
-    pub cx: usize,
-    pub cy: usize,
-    pub cz: usize,
+    pub cx: i32,
+    pub cy: i32,
+    pub cz: i32,
     pub op: Option<MeshData>,
     pub cut: Option<MeshData>,
     pub wat: Option<MeshData>,
@@ -90,9 +90,73 @@ struct FaceKey {
     blk: [u8; 4],
 }
 
+/// Gepufferte 18×18×18-Sicht um eine Sektion (Luft/Licht-Fallback für fehlende Nachbarn).
+pub struct SecView {
+    x0: i32,
+    y0: i32,
+    z0: i32,
+    b: Box<[u8]>,
+    l: Box<[u8]>,
+}
+
+const PAD: i32 = 1;
+const PSIZE: usize = CS + 2; // 18
+
+impl SecView {
+    pub fn new(world: &World, cx: i32, cy: i32, cz: i32) -> Self {
+        let x0 = cx * CS as i32;
+        let y0 = cy * CS as i32;
+        let z0 = cz * CS as i32;
+        let n = PSIZE * PSIZE * PSIZE;
+        let mut b = vec![0u8; n].into_boxed_slice();
+        let mut l = vec![0u8; n].into_boxed_slice();
+        for ly in -PAD..(CS as i32 + PAD) {
+            let y = y0 + ly;
+            for lz in -PAD..(CS as i32 + PAD) {
+                let z = z0 + lz;
+                for lx in -PAD..(CS as i32 + PAD) {
+                    let x = x0 + lx;
+                    let idx = (((ly + PAD) as usize * PSIZE + (lz + PAD) as usize) * PSIZE) + (lx + PAD) as usize;
+                    b[idx] = world.get(x, y, z);
+                    l[idx] = world.light(x, y, z);
+                }
+            }
+        }
+        Self { x0, y0, z0, b, l }
+    }
+
+    #[inline]
+    fn idx(&self, x: i32, y: i32, z: i32) -> Option<usize> {
+        let lx = x - self.x0 + PAD;
+        let ly = y - self.y0 + PAD;
+        let lz = z - self.z0 + PAD;
+        if lx < 0 || ly < 0 || lz < 0 || lx >= PSIZE as i32 || ly >= PSIZE as i32 || lz >= PSIZE as i32 {
+            None
+        } else {
+            Some(((ly as usize * PSIZE + lz as usize) * PSIZE) + lx as usize)
+        }
+    }
+
+    #[inline]
+    pub fn get(&self, x: i32, y: i32, z: i32) -> u8 {
+        self.idx(x, y, z).map_or(0, |i| self.b[i])
+    }
+
+    #[inline]
+    pub fn light(&self, x: i32, y: i32, z: i32) -> u8 {
+        self.idx(x, y, z).map_or(0, |i| self.l[i])
+    }
+
+    #[inline]
+    pub fn opaq_at(&self, x: i32, y: i32, z: i32) -> bool {
+        let id = self.get(x, y, z) as usize;
+        id < BLOCKS.len() && BLOCKS[id].opaq
+    }
+}
+
 #[inline]
 fn corner_light_ao(
-    world: &World,
+    view: &SecView,
     x: i32,
     y: i32,
     z: i32,
@@ -116,29 +180,29 @@ fn corner_light_ao(
     let ccy = s1y + v_vec[1] * dv;
     let ccz = s1z + v_vec[2] * dv;
 
-    let o1 = if world.opaq_at(s1x, s1y, s1z) { 1u8 } else { 0 };
-    let o2 = if world.opaq_at(s2x, s2y, s2z) { 1u8 } else { 0 };
-    let oc = if o1 != 0 && o2 != 0 { 1u8 } else if world.opaq_at(ccx, ccy, ccz) { 1u8 } else { 0 };
+    let o1 = if view.opaq_at(s1x, s1y, s1z) { 1u8 } else { 0 };
+    let o2 = if view.opaq_at(s2x, s2y, s2z) { 1u8 } else { 0 };
+    let oc = if o1 != 0 && o2 != 0 { 1u8 } else if view.opaq_at(ccx, ccy, ccz) { 1u8 } else { 0 };
     let ao_idx = if o1 != 0 && o2 != 0 { 0usize } else { (3 - o1 - o2 - oc) as usize };
 
-    let l0 = world.light(nx, ny, nz);
+    let l0 = view.light(nx, ny, nz);
     let mut sk = (l0 >> 4) as f32;
     let mut bl = (l0 & 0x0F) as f32;
     let mut cnt = 1.0f32;
     if o1 == 0 {
-        let l1 = world.light(s1x, s1y, s1z);
+        let l1 = view.light(s1x, s1y, s1z);
         sk += (l1 >> 4) as f32;
         bl += (l1 & 0x0F) as f32;
         cnt += 1.0;
     }
     if o2 == 0 {
-        let l2 = world.light(s2x, s2y, s2z);
+        let l2 = view.light(s2x, s2y, s2z);
         sk += (l2 >> 4) as f32;
         bl += (l2 & 0x0F) as f32;
         cnt += 1.0;
     }
     if oc == 0 {
-        let l3 = world.light(ccx, ccy, ccz);
+        let l3 = view.light(ccx, ccy, ccz);
         sk += (l3 >> 4) as f32;
         bl += (l3 & 0x0F) as f32;
         cnt += 1.0;
@@ -146,7 +210,7 @@ fn corner_light_ao(
     let mut sk_avg = sk / cnt;
     let bl_avg = bl / cnt;
     if is_leaf_or_water {
-        let lo = world.light(x, y, z);
+        let lo = view.light(x, y, z);
         sk_avg = sk_avg.max((lo >> 4) as f32);
     }
     let sky_u8 = (sk_avg / 15.0 * 255.0).round().clamp(0.0, 255.0) as u8;
@@ -167,26 +231,20 @@ fn hash_xyz(x: i32, y: i32, z: i32) -> f32 {
 }
 
 /// Baut eine einzelne 16×16×16 Chunk-Sektion mit **Greedy Meshing** für opake Würfel & Wasser.
-pub fn build_section(world: &World, tex: &TexLookup, cx: usize, cy: usize, cz: usize) -> SectionMesh {
-    let x0 = (cx * CS) as i32;
-    let y0 = (cy * CS) as i32;
-    let z0 = (cz * CS) as i32;
+pub fn build_section(world: &World, tex: &TexLookup, cx: i32, cy: i32, cz: i32) -> SectionMesh {
+    let x0 = cx * CS as i32;
+    let y0 = cy * CS as i32;
+    let z0 = cz * CS as i32;
+    let view = SecView::new(world, cx, cy, cz);
 
     // Schnellprüfung: völlig leerer Chunk + welche Render-Passes überhaupt gebraucht werden
     let mut has_cube = false;
     let mut has_water = false;
     let mut has_cut = false;
-    for dz in 0..CS {
-        for dx in 0..CS {
-            let base = ((cz * CS + dz) * WX + (cx * CS + dx)) * WY + cy * CS;
-            let col = &world.b[base..base + CS];
-            // 16-Byte-Schnelltest: leere Spalte sofort überspringen
-            let lo = u64::from_ne_bytes(col[0..8].try_into().unwrap());
-            let hi = u64::from_ne_bytes(col[8..16].try_into().unwrap());
-            if (lo | hi) == 0 {
-                continue;
-            }
-            for &id in col {
+    for lz in 0..CS as i32 {
+        for lx in 0..CS as i32 {
+            for ly in 0..CS as i32 {
+                let id = view.get(x0 + lx, y0 + ly, z0 + lz);
                 if id == 0 { continue; }
                 let rt = BLOCKS[id as usize].rt;
                 if rt == RT_CUBE { has_cube = true; }
@@ -242,7 +300,7 @@ pub fn build_section(world: &World, tex: &TexLookup, cx: usize, cy: usize, cz: u
                         p[a] += slice;
                         p[ua] += u;
                         p[va] += v;
-                        let id = world.b[(p[2] as usize * WX + p[0] as usize) * WY + p[1] as usize];
+                        let id = view.get(p[0], p[1], p[2]);
                         let m_idx = (v as usize) * CS + u as usize;
                         if id == 0 {
                             mask[m_idx] = None;
@@ -258,7 +316,7 @@ pub fn build_section(world: &World, tex: &TexLookup, cx: usize, cy: usize, cz: u
                         let nx = p[0] + dir[0];
                         let ny = p[1] + dir[1];
                         let nz = p[2] + dir[2];
-                        let nid = world.get(nx, ny, nz);
+                        let nid = view.get(nx, ny, nz);
                         if is_water_pass {
                             if nid == BlockId::Water as u8 || BLOCKS[nid as usize].opaq {
                                 mask[m_idx] = None;
@@ -286,7 +344,7 @@ pub fn build_section(world: &World, tex: &TexLookup, cx: usize, cy: usize, cz: u
                             let du = if cu != 0 { 1 } else { -1 };
                             let dv = if cv != 0 { 1 } else { -1 };
                             let (aoi, skyi, blki, aou8) = corner_light_ao(
-                                world, p[0], p[1], p[2], nx, ny, nz, u_vec, v_vec, du, dv, is_water_pass, is_water_pass,
+                                &view, p[0], p[1], p[2], nx, ny, nz, u_vec, v_vec, du, dv, is_water_pass, is_water_pass,
                             );
                             ao[k] = aou8;
                             sky[k] = skyi;
@@ -386,17 +444,16 @@ pub fn build_section(world: &World, tex: &TexLookup, cx: usize, cy: usize, cz: u
         let z = z0 + lz;
         for lx in 0..CS as i32 {
             let x = x0 + lx;
-            let col_base = (z as usize * WX + x as usize) * WY;
             for ly in 0..CS as i32 {
                 let y = y0 + ly;
-                let id = world.b[col_base + y as usize];
+                let id = view.get(x, y, z);
                 if id == 0 { continue; }
                 let def = &BLOCKS[id as usize];
                 let rt = def.rt;
                 if rt == RT_CUBE || rt == RT_WATER { continue; }
 
                 if rt == RT_CROSS || rt == RT_TORCH {
-                    let li = world.light(x, y, z);
+                    let li = view.light(x, y, z);
                     let sk = ((li >> 4) as f32 / 15.0 * 255.0).round() as u8;
                     let bl = ((li & 0x0F) as f32 / 15.0 * 255.0).round() as u8;
                     let layer = tex.layers[id as usize][0];
@@ -441,18 +498,141 @@ pub fn build_section(world: &World, tex: &TexLookup, cx: usize, cy: usize, cz: u
                 }
 
                 let is_leaf = rt == RT_LEAF;
+                if is_leaf {
+                    // Hybride Baumkrone: statt Vollblock-Würfeln 3 gekreuzte, leicht gekippte/hängende
+                    // Alpha-Cutout-Nadelzweig-Karten (~1.9–2.6 m Spannweite) pro Laub-Voxel!
+                    let mut open_cnt = 0u32;
+                    let mut max_sky = (view.light(x, y, z) >> 4) as u8;
+                    let mut max_blk = (view.light(x, y, z) & 0x0F) as u8;
+                    let mut leaf_nbrs = 0u32;
+                    for d in 0..6usize {
+                        let dir = DIRS[d];
+                        let nx = x + dir[0];
+                        let ny = y + dir[1];
+                        let nz = z + dir[2];
+                        let nid = view.get(nx, ny, nz);
+                        if !BLOCKS[nid as usize].opaq {
+                            open_cnt += 1;
+                            if nid == id { leaf_nbrs += 1; }
+                            let nl = view.light(nx, ny, nz);
+                            max_sky = max_sky.max((nl >> 4) as u8);
+                            max_blk = max_blk.max((nl & 0x0F) as u8);
+                        }
+                    }
+                    if open_cnt == 0 { continue; }
+                    // Leichte Selbstverschattung im Inneren der Krone für plastische Tiefe
+                    let sk_raw = (max_sky as f32 / 15.0).clamp(0.0, 1.0);
+                    let bl_raw = (max_blk as f32 / 15.0).clamp(0.0, 1.0);
+                    let sk = (sk_raw * 255.0).round() as u8;
+                    let bl = (bl_raw * 255.0).round() as u8;
+                    let ao_in = (0.58 + (open_cnt as f32 / 6.0) * 0.24 - (leaf_nbrs as f32 * 0.03)).clamp(0.46, 0.90);
+                    let ao_out = (ao_in + 0.16).clamp(0.62, 1.0);
+                    let ao_base = (ao_in * 255.0).round() as u8;
+                    let ao_tip = (ao_out * 255.0).round() as u8;
+
+                    let h0 = hash_xyz(x, y, z);
+                    let h1 = hash_xyz(y, z, x);
+                    let h2 = hash_xyz(z, x, y);
+                    let h3 = hash_xyz(x ^ 17, y ^ 31, z ^ 53);
+
+                    let cx_f = lx as f32 + 0.5 + (h0 - 0.5) * 0.42;
+                    let cy_f = ly as f32 + 0.5 + (h1 - 0.5) * 0.32;
+                    let cz_f = lz as f32 + 0.5 + (h2 - 0.5) * 0.42;
+                    let layer = tex.layers[id as usize][0];
+                    let flags = 8u8 | 4u8 | 1u8 | if def.glow { 2 } else { 0 }; // FracUV | Leaf | Wind
+
+                    let is_pine = id == BlockId::Pineleaf as u8;
+                    let base_span = if is_pine { 1.12 + h3 * 0.28 } else { 0.88 + h3 * 0.22 }; // Halbe Breite -> ~2.2–2.8 m
+                    let yaw0 = h0 * std::f32::consts::TAU;
+
+                    let emit_card = |cut: &mut MeshData,
+                                     yaw: f32,
+                                     pitch: f32,
+                                     roll: f32,
+                                     hw: f32,
+                                     hl: f32,
+                                     shade_b: u8,
+                                     shade_t: u8| {
+                        let (sy, cy) = yaw.sin_cos();
+                        let (sp, cp) = pitch.sin_cos();
+                        let (sr, cr) = roll.sin_cos();
+                        // Basisvektoren: Forward zeigt entlang der Zweigachse (mit Neigung/Droop)
+                        let f = [sy * cp, sp, cy * cp];
+                        let r0 = [cy, 0.0, -sy];
+                        let u0 = [-sy * sp, cp, -cy * sp];
+                        let right = [
+                            r0[0] * cr + u0[0] * sr,
+                            r0[1] * cr + u0[1] * sr,
+                            r0[2] * cr + u0[2] * sr,
+                        ];
+                        let mk = |su: f32, sv: f32| -> [i16; 4] {
+                            let px = cx_f + right[0] * (su * hw) + f[0] * (sv * hl);
+                            let py = cy_f + right[1] * (su * hw) + f[1] * (sv * hl);
+                            let pz = cz_f + right[2] * (su * hw) + f[2] * (sv * hl);
+                            [
+                                (px * 64.0).round().clamp(-32760.0, 32760.0) as i16,
+                                (py * 64.0).round().clamp(-32760.0, 32760.0) as i16,
+                                (pz * 64.0).round().clamp(-32760.0, 32760.0) as i16,
+                                0,
+                            ]
+                        };
+                        let verts = [
+                            ChunkVert { pos: mk(-1.0, -0.75), uv: [0, 0],     a_s: [shade_b, flags], a_l: [layer, sk, bl, ao_base] },
+                            ChunkVert { pos: mk( 1.0, -0.75), uv: [255, 0],   a_s: [shade_b, flags], a_l: [layer, sk, bl, ao_base] },
+                            ChunkVert { pos: mk( 1.0,  1.25), uv: [255, 255], a_s: [shade_t, flags], a_l: [layer, sk, bl, ao_tip] },
+                            ChunkVert { pos: mk(-1.0,  1.25), uv: [0, 255],   a_s: [shade_t, flags], a_l: [layer, sk, bl, ao_tip] },
+                        ];
+                        cut.push_quad(verts, false);
+                    };
+
+                    // Karte 1: Breiter, leicht hängender Hauptfächer (schließt Ansicht von oben)
+                    emit_card(
+                        &mut cut,
+                        yaw0,
+                        -0.22 + (h1 - 0.5) * 0.28,
+                        (h2 - 0.5) * 0.26,
+                        base_span * 1.02,
+                        base_span * 1.08,
+                        205,
+                        252,
+                    );
+                    // Karte 2: Schräg gestellter Seitenfächer (Silhouette von unten/seitlich)
+                    emit_card(
+                        &mut cut,
+                        yaw0 + 2.094 + (h2 - 0.5) * 0.35,
+                        -0.68 + (h3 - 0.5) * 0.28,
+                        (h0 - 0.5) * 0.34,
+                        base_span * 0.92,
+                        base_span * 0.98,
+                        182,
+                        242,
+                    );
+                    // Karte 3: Gegenläufig gekippter Kreuzfächer (verhindert flache Kanten)
+                    emit_card(
+                        &mut cut,
+                        yaw0 + 4.188 + (h3 - 0.5) * 0.35,
+                        0.58 + (h0 - 0.5) * 0.26,
+                        (h1 - 0.5) * 0.34,
+                        base_span * 0.88,
+                        base_span * 0.94,
+                        178,
+                        236,
+                    );
+                    raw_quads += 3;
+                    greedy_quads += 3;
+                    continue;
+                }
+
                 let is_plat = rt == RT_PLAT;
-                let target = if is_leaf { &mut cut } else { &mut op };
-                let flags = 8u8 | if is_leaf { 4 } else { 0 } | if def.glow { 2 } else { 0 };
+                let target = &mut op;
+                let flags = 8u8 | if def.glow { 2 } else { 0 };
                 for d in 0..6usize {
                     let dir = DIRS[d];
                     let nx = x + dir[0];
                     let ny = y + dir[1];
                     let nz = z + dir[2];
-                    let nid = world.get(nx, ny, nz);
-                    if is_leaf {
-                        if BLOCKS[nid as usize].opaq || nid == id { continue; }
-                    } else if is_plat {
+                    let nid = view.get(nx, ny, nz);
+                    if is_plat {
                         if BLOCKS[nid as usize].opaq && d != 3 { continue; }
                     }
                     let a = d >> 1;
@@ -504,7 +684,7 @@ pub fn build_section(world: &World, tex: &TexLookup, cx: usize, cy: usize, cz: u
                         let du = if cu != 0 { 1 } else { -1 };
                         let dv = if cv != 0 { 1 } else { -1 };
                         let (aoi, skyi, blki, aou8) = corner_light_ao(
-                            world, x, y, z, nx, ny, nz, u_vec, v_vec, du, dv, is_leaf, false,
+                            &view, x, y, z, nx, ny, nz, u_vec, v_vec, du, dv, false, false,
                         );
                         if k == 0 || k == 2 { ao_sum02 += aoi as u16; } else { ao_sum13 += aoi as u16; }
                         verts[k] = ChunkVert {
