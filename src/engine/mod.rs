@@ -1,7 +1,7 @@
 pub mod audio;
 pub mod color;
 pub mod font;
-pub mod gl_ui;
+pub mod vk_ui;
 pub mod input;
 pub mod rng;
 

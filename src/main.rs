@@ -1,4 +1,4 @@
-//! Einstiegspunkt für Peckventure 3D (Rust / OpenGL 3.3 Core).
+//! Einstiegspunkt für Peckventure 3D (Rust / Vulkan 1.2).
 //! Unterstützt `--bench` für reproduzierbare Performance- & Footprint-Messungen.
 
 mod app;
@@ -103,6 +103,12 @@ fn run_bench() {
     let _map = world.build_map_rgba();
     let map_ms = t5.elapsed().as_secs_f64() * 1000.0;
 
+    let t6 = Instant::now();
+    let lod = crate::world::lod::build_lod_mesh(world.seed);
+    let lod_ms = t6.elapsed().as_secs_f64() * 1000.0;
+    let lod_vram_mb = (lod.verts.len() * std::mem::size_of::<crate::world::lod::LodVert>()
+        + lod.indices.len() * 4) as f64 / (1024.0 * 1024.0);
+
     let rss_kb = read_vm_status_kb("VmRSS:");
     let hwm_kb = read_vm_status_kb("VmHWM:");
     let vram_bytes = total_verts * std::mem::size_of::<crate::world::mesher::ChunkVert>() + total_tris * 6;
@@ -119,6 +125,7 @@ fn run_bench() {
     println!("raw_quads         : {}", raw_quads);
     println!("greedy_quads      : {} ({:.1}% weniger Quads)", greedy_quads, reduction);
     println!("mesh_vram_mb      : {:.2} (16B Vertex + u16 Index)", vram_bytes as f64 / (1024.0 * 1024.0));
+    println!("lod_3km_ms        : {:.2} ({} cells, {} verts, {:.2} MB VRAM)", lod_ms, lod.cell_count, lod.verts.len(), lod_vram_mb);
     println!("serialize_ms      : {:.2} ({:.2} MB Base64)", ser_ms, b64.len() as f64 / (1024.0 * 1024.0));
     println!("deserialize_ms    : {:.2}", deser_ms);
     println!("minimap_ms        : {:.2}", map_ms);

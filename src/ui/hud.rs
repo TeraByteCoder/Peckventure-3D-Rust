@@ -5,10 +5,10 @@ use crate::data::icons::IconAtlas;
 use crate::data::items::WINGS;
 use crate::data::quests::QUESTS;
 use crate::data::ui_col;
-use crate::engine::gl_ui::GlUi;
+use crate::engine::vk_ui::{UiTex, VkUi};
 use crate::engine::Color;
 use crate::game::{AimTarget, GameState, Overlay};
-use crate::gfx::GlRenderer;
+use crate::gfx::VkRenderer;
 use crate::ui::{draw_icon, draw_panel, draw_slot_bg};
 use crate::world::{World, BIOMES, WX, WZ};
 use glam::{Mat4, Vec4};
@@ -23,8 +23,8 @@ pub struct HudPerf {
 }
 
 pub fn draw_hud(
-    ui: &mut GlUi,
-    renderer: &GlRenderer,
+    ui: &mut VkUi,
+    renderer: &VkRenderer,
     icons: &IconAtlas,
     gs: &GameState,
     world: &World,
@@ -73,7 +73,7 @@ pub fn draw_hud(
         let full = gs.player.hp >= (i + 1) * 20;
         let half = !full && gs.player.hp > i * 20;
         let uv_key = if full { "heart_full" } else if half { "heart_half" } else { "heart_empty" };
-        draw_icon(ui, renderer.icon_tex, icons, uv_key, hx, hy, 8.0);
+        draw_icon(ui, icons, uv_key, hx, hy, 8.0);
     }
     let sta_max = WINGS[gs.player.wings].sta;
     let sta_t = (gs.player.sta / sta_max.max(1.0)).clamp(0.0, 1.0);
@@ -141,7 +141,7 @@ pub fn draw_hud(
         let sy = hy + 2.0;
         draw_slot_bg(ui, sx, sy, ss, gs.player.sel == i, false);
         if let Some(slot) = gs.player.inv[i] {
-            draw_icon(ui, renderer.icon_tex, icons, slot.id.as_str(), sx + 2.0, sy + 2.0, ss - 4.0);
+            draw_icon(ui, icons, slot.id.as_str(), sx + 2.0, sy + 2.0, ss - 4.0);
             if slot.n > 1 {
                 ui.text(&slot.n.to_string(), sx + ss - 2.0, sy + ss - 8.0, Color::WHITE, 1, 2, Some(ui_col::SHADOW));
             }
@@ -163,7 +163,7 @@ pub fn draw_hud(
     let v0 = ((gs.player.z - r_blocks) / WZ as f32).clamp(0.0, 1.0);
     let u1 = ((gs.player.x + r_blocks) / WX as f32).clamp(0.0, 1.0);
     let v1 = ((gs.player.z + r_blocks) / WZ as f32).clamp(0.0, 1.0);
-    ui.image_uv(renderer.map_tex, mx, my, ms, ms, u0, v0, u1, v1, Color::WHITE);
+    ui.image_uv(UiTex::Map, mx, my, ms, ms, u0, v0, u1, v1, Color::WHITE);
     // Kuno Punkt (blau)
     let kx = mx + ((gs.kuno.x / WX as f32 - u0) / (u1 - u0).max(1e-4)) * ms;
     let kz = my + ((gs.kuno.z / WZ as f32 - v0) / (v1 - v0).max(1e-4)) * ms;

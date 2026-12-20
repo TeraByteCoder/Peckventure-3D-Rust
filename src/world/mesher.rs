@@ -172,20 +172,30 @@ pub fn build_section(world: &World, tex: &TexLookup, cx: usize, cy: usize, cz: u
     let y0 = (cy * CS) as i32;
     let z0 = (cz * CS) as i32;
 
-    // Schnellprüfung: völlig leerer Chunk?
-    let mut has_any = false;
-    'empty_check: for dz in 0..CS {
+    // Schnellprüfung: völlig leerer Chunk + welche Render-Passes überhaupt gebraucht werden
+    let mut has_cube = false;
+    let mut has_water = false;
+    let mut has_cut = false;
+    for dz in 0..CS {
         for dx in 0..CS {
             let base = ((cz * CS + dz) * WX + (cx * CS + dx)) * WY + cy * CS;
-            for dy in 0..CS {
-                if world.b[base + dy] != 0 {
-                    has_any = true;
-                    break 'empty_check;
-                }
+            let col = &world.b[base..base + CS];
+            // 16-Byte-Schnelltest: leere Spalte sofort überspringen
+            let lo = u64::from_ne_bytes(col[0..8].try_into().unwrap());
+            let hi = u64::from_ne_bytes(col[8..16].try_into().unwrap());
+            if (lo | hi) == 0 {
+                continue;
+            }
+            for &id in col {
+                if id == 0 { continue; }
+                let rt = BLOCKS[id as usize].rt;
+                if rt == RT_CUBE { has_cube = true; }
+                else if rt == RT_WATER { has_water = true; }
+                else { has_cut = true; }
             }
         }
     }
-    if !has_any {
+    if !has_cube && !has_water && !has_cut {
         return SectionMesh { cx, cy, cz, op: None, cut: None, wat: None, raw_quads: 0, greedy_quads: 0 };
     }
 
@@ -199,6 +209,9 @@ pub fn build_section(world: &World, tex: &TexLookup, cx: usize, cy: usize, cz: u
     // 1. Greedy Meshing für opake Würfel (RT_CUBE) & Wasser (RT_WATER)
     // -------------------------------------------------------------
     for is_water_pass in [false, true] {
+        if (is_water_pass && !has_water) || (!is_water_pass && !has_cube) {
+            continue;
+        }
         let target = if is_water_pass { &mut wat } else { &mut op };
         for d in 0..6usize {
             let dir = DIRS[d];
@@ -368,6 +381,7 @@ pub fn build_section(world: &World, tex: &TexLookup, cx: usize, cy: usize, cz: u
     // -------------------------------------------------------------
     // 2. Laub (RT_LEAF), Kreuzpflanzen (RT_CROSS), Fackeln (RT_TORCH), Plattformen (RT_PLAT)
     // -------------------------------------------------------------
+    if has_cut {
     for lz in 0..CS as i32 {
         let z = z0 + lz;
         for lx in 0..CS as i32 {
@@ -506,6 +520,7 @@ pub fn build_section(world: &World, tex: &TexLookup, cx: usize, cy: usize, cz: u
                 }
             }
         }
+    }
     }
 
     SectionMesh {

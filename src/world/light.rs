@@ -8,12 +8,14 @@ impl World {
         let n_threads = std::thread::available_parallelism().map(|n| n.get()).unwrap_or(4).clamp(1, 12);
         let rows_per = (WZ + n_threads - 1) / n_threads;
 
-        // 1. Paralleler vertikaler Himmelslicht-Pass
+        // 1. Paralleler vertikaler Himmelslicht-Pass + gleichzeitiges Sammeln aller Blocklicht-Quellen
+        //    (spart einen kompletten Single-Thread-Scan über 14,1 Mio. Voxel!)
         let b_ref = &self.b;
+        let mut emit_lists: Vec<Vec<u32>> = vec![Vec::new(); n_threads];
         std::thread::scope(|sc| {
             let l_chunks = self.l.chunks_mut(rows_per * WX * WY);
             let h_chunks = self.height.chunks_mut(rows_per * WX);
-            for (ti, (lc, hc)) in l_chunks.zip(h_chunks).enumerate() {
+            for (ti, ((lc, hc), emits)) in l_chunks.zip(h_chunks).zip(emit_lists.iter_mut()).enumerate() {
                 let z0 = ti * rows_per;
                 sc.spawn(move || {
                     let nz = hc.len() / WX;
@@ -28,20 +30,30 @@ impl World {
                             for y in (0..WY).rev() {
                                 let id = b_ref[global_base + y] as usize;
                                 let def = &BLOCKS[id];
+                                if def.emit != 0 {
+                                    emits.push((global_base + y) as u32);
+                                }
                                 if def.opaq {
                                     if !hs {
                                         h_val = y as u8;
                                     }
-                                    lc[local_base + y] = 0;
-                                    // Darunter kein direktes Himmelslicht
+                                    lc[local_base + y] = def.emit;
+                                    // Darunter kein direktes Himmelslicht, aber Blocklicht-Quellen einsammeln
                                     for yy in 0..y {
-                                        lc[local_base + yy] = 0;
+                                        let cid = b_ref[global_base + yy] as usize;
+                                        let ce = BLOCKS[cid].emit;
+                                        if ce != 0 {
+                                            emits.push((global_base + yy) as u32);
+                                            lc[local_base + yy] = ce;
+                                        } else {
+                                            lc[local_base + yy] = 0;
+                                        }
                                     }
                                     break;
                                 }
                                 s -= def.ldim as i32;
                                 if s < 0 { s = 0; }
-                                lc[local_base + y] = (s as u8) << 4;
+                                lc[local_base + y] = ((s as u8) << 4) | def.emit;
                                 if s < 15 && !hs {
                                     h_val = y as u8;
                                     hs = true;
@@ -54,36 +66,47 @@ impl World {
             }
         });
 
-        // 2. Himmelslicht seitlich ausbreiten (nur Randzellen tieferer Nachbarsäulen)
-        let mut q: Vec<u32> = Vec::with_capacity(1 << 19);
-        for z in 0..WZ {
-            for x in 0..WX {
-                let k = z * WX + x;
-                let h = self.height[k] as usize;
-                let mut mh = h;
-                if x > 0 { mh = mh.max(self.height[k - 1] as usize); }
-                if x + 1 < WX { mh = mh.max(self.height[k + 1] as usize); }
-                if z > 0 { mh = mh.max(self.height[k - WX] as usize); }
-                if z + 1 < WZ { mh = mh.max(self.height[k + WX] as usize); }
-                let base = k * WY;
-                let y_hi = mh.min(WY - 1);
-                for y in h..=y_hi {
-                    if (self.l[base + y] >> 4) > 1 {
-                        q.push((base + y) as u32);
+        // 2. Himmelslicht seitlich ausbreiten (parallele Seed-Sammlung über alle Zeilen)
+        let mut sky_seed_lists: Vec<Vec<u32>> = vec![Vec::new(); n_threads];
+        let h_ref = &self.height;
+        let l_ref = &self.l;
+        std::thread::scope(|sc| {
+            for (ti, seeds) in sky_seed_lists.iter_mut().enumerate() {
+                let z0 = ti * rows_per;
+                let z1 = (z0 + rows_per).min(WZ);
+                sc.spawn(move || {
+                    for z in z0..z1 {
+                        for x in 0..WX {
+                            let k = z * WX + x;
+                            let h = h_ref[k] as usize;
+                            let mut mh = h;
+                            if x > 0 { mh = mh.max(h_ref[k - 1] as usize); }
+                            if x + 1 < WX { mh = mh.max(h_ref[k + 1] as usize); }
+                            if z > 0 { mh = mh.max(h_ref[k - WX] as usize); }
+                            if z + 1 < WZ { mh = mh.max(h_ref[k + WX] as usize); }
+                            let base = k * WY;
+                            let y_hi = mh.min(WY - 1);
+                            for y in h..=y_hi {
+                                if (l_ref[base + y] >> 4) > 1 {
+                                    seeds.push((base + y) as u32);
+                                }
+                            }
+                        }
                     }
-                }
+                });
             }
+        });
+        let total_sky: usize = sky_seed_lists.iter().map(|v| v.len()).sum();
+        let mut q: Vec<u32> = Vec::with_capacity(total_sky.max(1 << 16));
+        for v in sky_seed_lists {
+            q.extend_from_slice(&v);
         }
         Self::flood_raw(&self.b, &mut self.l, &mut q, true, None);
 
-        // 3. Blocklicht-Quellen einsammeln & ausbreiten
+        // 3. Blocklicht-Quellen aus Step 1 direkt ausbreiten
         q.clear();
-        for (i, &id) in self.b.iter().enumerate() {
-            let e = BLOCKS[id as usize].emit;
-            if e != 0 {
-                self.l[i] = (self.l[i] & 0xF0) | e;
-                q.push(i as u32);
-            }
+        for v in emit_lists {
+            q.extend_from_slice(&v);
         }
         Self::flood_raw(&self.b, &mut self.l, &mut q, false, None);
     }

@@ -3,7 +3,7 @@
 use crate::audio_game::Sfx;
 use crate::data::achievements::ACHIEVEMENTS;
 use crate::data::ui_col;
-use crate::engine::gl_ui::GlUi;
+use crate::engine::vk_ui::VkUi;
 use crate::engine::{Color, Input};
 use crate::game::{GameState, Overlay};
 use crate::ui::{draw_button, draw_panel, draw_slider, draw_toggle};
@@ -19,7 +19,7 @@ pub enum MenuAction {
     ApplyGraphics,
 }
 
-pub fn draw_loading(ui: &mut GlUi, label: &str, progress: f32) {
+pub fn draw_loading(ui: &mut VkUi, label: &str, progress: f32) {
     let vw = ui.vw;
     let vh = ui.vh;
     ui.rect(0.0, 0.0, vw, vh, Color::hex("#16100c"));
@@ -32,12 +32,12 @@ pub fn draw_loading(ui: &mut GlUi, label: &str, progress: f32) {
     ui.rect(bx + 1.0, by + 1.0, (bw - 2.0) * progress.clamp(0.0, 1.0), 6.0, ui_col::GOLD);
 }
 
-pub fn draw_main_menu(ui: &mut GlUi, input: &Input, has_save: bool, gs: &mut GameState) -> MenuAction {
+pub fn draw_main_menu(ui: &mut VkUi, input: &Input, has_save: bool, gs: &mut GameState) -> MenuAction {
     let vw = ui.vw;
     let vh = ui.vh;
     ui.rect(0.0, 0.0, vw, vh, Color::rgba_f(13, 8, 5, 0.30));
     ui.text("PECKVENTURE 3D", vw * 0.5, 28.0, ui_col::GOLD, 3, 1, Some(ui_col::SHADOW));
-    ui.text("Rust / OpenGL 3.3 Core · v2.1.1", vw * 0.5, 56.0, ui_col::DIM, 1, 1, Some(ui_col::SHADOW));
+    ui.text("Rust / Vulkan 1.2 · v2.1.1", vw * 0.5, 56.0, ui_col::DIM, 1, 1, Some(ui_col::SHADOW));
 
     let bw = 136.0;
     let bx = (vw - bw) * 0.5;
@@ -72,7 +72,7 @@ pub fn draw_main_menu(ui: &mut GlUi, input: &Input, has_save: bool, gs: &mut Gam
     MenuAction::None
 }
 
-pub fn draw_pause(ui: &mut GlUi, input: &Input, gs: &mut GameState) -> MenuAction {
+pub fn draw_pause(ui: &mut VkUi, input: &Input, gs: &mut GameState) -> MenuAction {
     let vw = ui.vw;
     let vh = ui.vh;
     ui.rect(0.0, 0.0, vw, vh, Color::rgba_f(0, 0, 0, 0.55));
@@ -120,7 +120,7 @@ pub fn draw_pause(ui: &mut GlUi, input: &Input, gs: &mut GameState) -> MenuActio
     MenuAction::None
 }
 
-pub fn draw_options(ui: &mut GlUi, input: &Input, gs: &mut GameState) -> MenuAction {
+pub fn draw_options(ui: &mut VkUi, input: &Input, gs: &mut GameState) -> MenuAction {
     let vw = ui.vw;
     let vh = ui.vh;
     ui.rect(0.0, 0.0, vw, vh, Color::rgba_f(0, 0, 0, 0.65));
@@ -185,7 +185,7 @@ pub fn draw_options(ui: &mut GlUi, input: &Input, gs: &mut GameState) -> MenuAct
     if changed_gfx { MenuAction::ApplyGraphics } else { MenuAction::None }
 }
 
-pub fn draw_controls(ui: &mut GlUi, input: &Input, gs: &mut GameState) {
+pub fn draw_controls(ui: &mut VkUi, input: &Input, gs: &mut GameState) {
     let vw = ui.vw;
     let vh = ui.vh;
     ui.rect(0.0, 0.0, vw, vh, Color::rgba_f(0, 0, 0, 0.65));
@@ -218,7 +218,7 @@ pub fn draw_controls(ui: &mut GlUi, input: &Input, gs: &mut GameState) {
     }
 }
 
-pub fn draw_achievements(ui: &mut GlUi, input: &Input, gs: &mut GameState) {
+pub fn draw_achievements(ui: &mut VkUi, input: &Input, gs: &mut GameState) {
     let vw = ui.vw;
     let vh = ui.vh;
     ui.rect(0.0, 0.0, vw, vh, Color::rgba_f(0, 0, 0, 0.65));
@@ -244,7 +244,7 @@ pub fn draw_achievements(ui: &mut GlUi, input: &Input, gs: &mut GameState) {
     }
 }
 
-pub fn draw_death(ui: &mut GlUi, input: &Input, gs: &GameState) -> MenuAction {
+pub fn draw_death(ui: &mut VkUi, input: &Input, gs: &GameState) -> MenuAction {
     let vw = ui.vw;
     let vh = ui.vh;
     ui.rect(0.0, 0.0, vw, vh, Color::rgba_f(46, 5, 5, 0.65));
@@ -256,7 +256,7 @@ pub fn draw_death(ui: &mut GlUi, input: &Input, gs: &GameState) -> MenuAction {
     MenuAction::None
 }
 
-pub fn draw_win(ui: &mut GlUi, input: &Input, gs: &mut GameState) -> MenuAction {
+pub fn draw_win(ui: &mut VkUi, input: &Input, gs: &mut GameState) -> MenuAction {
     let vw = ui.vw;
     let vh = ui.vh;
     ui.rect(0.0, 0.0, vw, vh, Color::rgba_f(13, 10, 3, 0.65));

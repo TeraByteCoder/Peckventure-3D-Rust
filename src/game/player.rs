@@ -82,7 +82,7 @@ pub fn compute_camera(gs: &GameState, aspect: f32) -> (Vec3, Mat4, Mat4) {
         cam_pos.y += (s * 2.7).cos() * gs.shake * 0.12;
     }
     let view = Mat4::look_at_rh(cam_pos, cam_pos + d, Vec3::Y);
-    let proj = Mat4::perspective_rh_gl(gs.settings.fov.to_radians(), aspect.max(0.2), 0.05, (gs.settings.rd * 3.0).max(600.0));
+    let proj = Mat4::perspective_rh_gl(gs.settings.fov.to_radians(), aspect.max(0.2), 0.08, 4800.0);
     (cam_pos, view, proj)
 }
 

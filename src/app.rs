@@ -1,14 +1,14 @@
-//! Haupt-App-Loop: `winit` + `glutin` OpenGL 3.3 Core + Asynchroner Multi-Thread Greedy-Mesher + Audio + Gamepad.
+//! Haupt-App-Loop: `winit` + nativer Vulkan-1.2-Renderer (`ash 0.38`) + Asynchroner Multi-Thread Greedy-Mesher + Audio + Gamepad.
 
 use crate::audio_game::{GameAudio, Sfx, Track};
 use crate::data::icons::IconAtlas;
 use crate::data::textures::TextureAtlas;
 use crate::engine::audio::AudioOutput;
-use crate::engine::gl_ui::GlUi;
+use crate::engine::vk_ui::VkUi;
 use crate::engine::{Color, Font, Input, Key};
 use crate::game::{GameState, Overlay, Screen};
 use crate::gfx::menu_scene::MenuScene;
-use crate::gfx::{GlRenderer, SpriteInstance};
+use crate::gfx::{SceneParams, SpriteInstance, VkRenderer};
 use crate::persistence;
 use crate::ui::hud::{draw_hud, HudPerf};
 use crate::ui::inventory::{draw_inventory, draw_map, draw_shop};
@@ -16,18 +16,11 @@ use crate::ui::screens::{
     draw_achievements, draw_controls, draw_death, draw_loading, draw_main_menu, draw_options,
     draw_pause, draw_win, MenuAction,
 };
+use crate::world::lod::{build_lod_mesh, LodMesh};
 use crate::world::mesher::{build_section, SectionMesh, TexLookup};
 use crate::world::{sec_coords, sec_key, World, CS, NCX, NCY, NCZ};
-use glam::{Mat4, Vec3};
-use glutin::config::{ConfigTemplateBuilder, GlConfig};
-use glutin::context::{ContextApi, ContextAttributesBuilder, NotCurrentGlContext, PossiblyCurrentContext, Version};
-use glutin::display::{GetGlDisplay, GlDisplay};
-use glutin::surface::{Surface, SurfaceAttributesBuilder, SwapInterval, WindowSurface};
-use glutin::prelude::GlSurface;
-use glutin_winit::DisplayBuilder;
-use winit::raw_window_handle::HasWindowHandle;
+use glam::Mat4;
 use std::collections::HashSet;
-use std::num::NonZeroU32;
 use std::sync::{mpsc, Arc, Mutex, RwLock};
 use std::time::{Duration, Instant};
 use winit::application::ApplicationHandler;
@@ -41,6 +34,7 @@ struct AsyncMesher {
     job_tx: mpsc::Sender<(usize, u64)>,
     res_rx: mpsc::Receiver<(usize, u64, SectionMesh)>,
     in_flight: HashSet<usize>,
+    overflow: Vec<(usize, u64, SectionMesh)>,
 }
 
 impl AsyncMesher {
@@ -49,9 +43,9 @@ impl AsyncMesher {
         let (res_tx, res_rx) = mpsc::channel::<(usize, u64, SectionMesh)>();
         let shared_rx = Arc::new(Mutex::new(job_rx));
         let n_workers = std::thread::available_parallelism()
-            .map(|n| n.get() / 3)
-            .unwrap_or(2)
-            .clamp(2, 4);
+            .map(|n| n.get().saturating_sub(2))
+            .unwrap_or(4)
+            .clamp(2, 10);
         for _ in 0..n_workers {
             let rx = Arc::clone(&shared_rx);
             let tx = res_tx.clone();
@@ -73,7 +67,7 @@ impl AsyncMesher {
                 }
             });
         }
-        Self { job_tx, res_rx, in_flight: HashSet::new() }
+        Self { job_tx, res_rx, in_flight: HashSet::new(), overflow: Vec::new() }
     }
 
     fn enqueue(&mut self, key: usize, gen: u64) {
@@ -82,15 +76,31 @@ impl AsyncMesher {
         }
     }
 
-    fn drain_uploads(&mut self, gl: &glow::Context, renderer: &mut GlRenderer, cur_gen: u64, budget_ms: f32) -> usize {
+    fn drain_uploads(&mut self, renderer: &mut VkRenderer, cur_gen: u64, budget_ms: f32, max_count: usize) -> usize {
         let t0 = Instant::now();
         let mut uploaded = 0usize;
-        while let Ok((key, gen, mesh)) = self.res_rx.try_recv() {
-            self.in_flight.remove(&key);
+        // Zuerst gepufferte Meshes aus dem letzten Frame (falls Staging-Ring voll war)
+        while let Some((key, gen, mesh)) = self.overflow.pop() {
             if gen != cur_gen { continue; }
-            renderer.upload_section(gl, key, mesh);
+            if !renderer.upload_section(key, &mesh) {
+                self.overflow.push((key, gen, mesh));
+                return uploaded;
+            }
+            self.in_flight.remove(&key);
             uploaded += 1;
-            if t0.elapsed().as_secs_f32() * 1000.0 > budget_ms {
+            if uploaded >= max_count || t0.elapsed().as_secs_f32() * 1000.0 > budget_ms {
+                return uploaded;
+            }
+        }
+        while let Ok((key, gen, mesh)) = self.res_rx.try_recv() {
+            if gen != cur_gen { continue; }
+            if !renderer.upload_section(key, &mesh) {
+                self.overflow.push((key, gen, mesh));
+                break;
+            }
+            self.in_flight.remove(&key);
+            uploaded += 1;
+            if uploaded >= max_count || t0.elapsed().as_secs_f32() * 1000.0 > budget_ms {
                 break;
             }
         }
@@ -100,17 +110,17 @@ impl AsyncMesher {
 
 enum GenPhase {
     Idle,
-    Running(mpsc::Receiver<World>),
+    MenuRunning(mpsc::Receiver<(World, LodMesh)>),
+    Running(mpsc::Receiver<(World, LodMesh)>),
     WarmingChunks,
 }
 
 struct AppState {
+    // `renderer` muss vor `window` gedroppt werden, damit VkSwapchainKHR/VkSurfaceKHR
+    // vor der Wayland-/X11-Surface zerstört werden (verhindert SIGSEGV beim Beenden).
+    renderer: VkRenderer,
     window: Window,
-    gl_surface: Surface<WindowSurface>,
-    gl_ctx: PossiblyCurrentContext,
-    gl: Arc<glow::Context>,
-    renderer: GlRenderer,
-    ui: GlUi,
+    ui: VkUi,
     icons: IconAtlas,
     menu_scene: MenuScene,
     world: Arc<RwLock<World>>,
@@ -148,48 +158,19 @@ impl ApplicationHandler for App {
         if self.state.is_some() { return; }
 
         let attrs = WindowAttributes::default()
-            .with_title("Peckventure 3D (Rust / OpenGL 3.3)")
+            .with_title("Peckventure 3D (Rust / Vulkan)")
             .with_inner_size(LogicalSize::new(1280.0, 720.0));
-        let template = ConfigTemplateBuilder::new()
-            .with_alpha_size(8)
-            .with_depth_size(24);
-        let display_builder = DisplayBuilder::new().with_window_attributes(Some(attrs));
-        let (window, gl_config) = display_builder
-            .build(event_loop, template, |configs| {
-                configs.reduce(|acc, c| if c.num_samples() < acc.num_samples() { c } else { acc }).unwrap()
-            })
-            .expect("OpenGL-Fenster fehlgeschlagen");
-        let window = window.expect("Kein Fenster erstellt");
-        let raw_handle = window.window_handle().ok().map(|h| h.as_raw());
-        let gl_display = gl_config.display();
-
-        let ctx_attrs = ContextAttributesBuilder::new()
-            .with_context_api(ContextApi::OpenGl(Some(Version::new(3, 3))))
-            .build(raw_handle);
-        let not_current = unsafe {
-            gl_display.create_context(&gl_config, &ctx_attrs).expect("GL 3.3 Context fehlgeschlagen")
-        };
+        let window = event_loop.create_window(attrs).expect("Fenster fehlgeschlagen");
         let sz = window.inner_size();
         let win_w = sz.width.max(1) as i32;
         let win_h = sz.height.max(1) as i32;
-        let surf_attrs = SurfaceAttributesBuilder::<WindowSurface>::new()
-            .build(raw_handle.unwrap(), NonZeroU32::new(win_w as u32).unwrap(), NonZeroU32::new(win_h as u32).unwrap());
-        let gl_surface = unsafe {
-            gl_display.create_window_surface(&gl_config, &surf_attrs).expect("GL Surface fehlgeschlagen")
-        };
-        let gl_ctx = not_current.make_current(&gl_surface).expect("GL make_current fehlgeschlagen");
-        let _ = gl_surface.set_swap_interval(&gl_ctx, SwapInterval::Wait(NonZeroU32::new(1).unwrap()));
-
-        let gl = unsafe {
-            Arc::new(glow::Context::from_loader_function_cstr(|s| gl_display.get_proc_address(s) as *const _))
-        };
 
         let tex_atlas = TextureAtlas::build();
         let tex_lookup = Arc::new(TexLookup::from_atlas(&tex_atlas));
         let icons = IconAtlas::build(&tex_atlas);
         let font = Font::new();
-        let mut renderer = GlRenderer::new(&gl, &tex_atlas, &icons, win_w, win_h);
-        let ui = GlUi::new(&gl, font);
+        let mut renderer = VkRenderer::new(&window, &tex_atlas, &icons, &font, win_w, win_h);
+        let ui = VkUi::new(font);
         let menu_scene = MenuScene::new();
 
         let settings = persistence::load_settings();
@@ -207,11 +188,8 @@ impl ApplicationHandler for App {
         audio.apply_vol(gs.settings.sfx, gs.settings.music);
         audio.set_track(Track::Menu);
 
-        self.state = Some(AppState {
+        let mut st = AppState {
             window,
-            gl_surface,
-            gl_ctx,
-            gl,
             renderer,
             ui,
             icons,
@@ -234,7 +212,9 @@ impl ApplicationHandler for App {
             save_timer: 60.0,
             gc_tick: 0,
             has_save: persistence::has_save(),
-        });
+        };
+        st.start_menu_world();
+        self.state = Some(st);
     }
 
     fn device_event(&mut self, _event_loop: &ActiveEventLoop, _id: DeviceId, event: DeviceEvent) {
@@ -259,16 +239,12 @@ impl ApplicationHandler for App {
                 event_loop.exit();
             }
             WindowEvent::Resized(sz) => {
-                st.win_w = sz.width.max(1) as i32;
-                st.win_h = sz.height.max(1) as i32;
-                st.gl_surface.resize(
-                    &st.gl_ctx,
-                    NonZeroU32::new(st.win_w as u32).unwrap(),
-                    NonZeroU32::new(st.win_h as u32).unwrap(),
-                );
+                st.win_w = sz.width as i32;
+                st.win_h = sz.height as i32;
+                st.renderer.swapchain_dirty = true;
             }
             WindowEvent::CursorMoved { position, .. } => {
-                let (vw, vh) = ui_virtual_size(st.win_w, st.win_h);
+                let (vw, vh) = ui_virtual_size(st.win_w.max(1), st.win_h.max(1));
                 st.input.mouse_x = position.x as f32 / st.win_w.max(1) as f32 * vw;
                 st.input.mouse_y = position.y as f32 / st.win_h.max(1) as f32 * vh;
             }
@@ -320,6 +296,26 @@ impl ApplicationHandler for App {
 }
 
 impl AppState {
+    fn start_menu_world(&mut self) {
+        let seed = crate::world::seed_from_str(crate::gfx::menu_scene::MENU_SEED);
+        let (tx, rx) = mpsc::channel();
+        std::thread::spawn(move || {
+            let (w, lod) = std::thread::scope(|sc| {
+                let lh = sc.spawn(|| build_lod_mesh(seed));
+                let w = World::generate(seed);
+                let lod = lh.join().unwrap();
+                (w, lod)
+            });
+            let _ = tx.send((w, lod));
+        });
+        self.menu_scene.reset_world();
+        self.gen_phase = GenPhase::MenuRunning(rx);
+        self.world_gen = self.world_gen.wrapping_add(1);
+        self.renderer.clear_sections();
+        self.mesher.in_flight.clear();
+        self.mesher.overflow.clear();
+    }
+
     fn start_new_world(&mut self) {
         self.gs.screen = Screen::Loading;
         self.gs.overlay = Overlay::None;
@@ -330,13 +326,19 @@ impl AppState {
             .max(1);
         let (tx, rx) = mpsc::channel();
         std::thread::spawn(move || {
-            let w = World::generate(seed);
-            let _ = tx.send(w);
+            let (w, lod) = std::thread::scope(|sc| {
+                let lh = sc.spawn(|| build_lod_mesh(seed));
+                let w = World::generate(seed);
+                let lod = lh.join().unwrap();
+                (w, lod)
+            });
+            let _ = tx.send((w, lod));
         });
         self.gen_phase = GenPhase::Running(rx);
         self.world_gen = self.world_gen.wrapping_add(1);
-        self.renderer.clear_sections(&self.gl);
+        self.renderer.clear_sections();
         self.mesher.in_flight.clear();
+        self.mesher.overflow.clear();
     }
 
     fn continue_saved_world(&mut self) {
@@ -344,13 +346,18 @@ impl AppState {
         let mut gs_new = GameState::new(&w, self.gs.settings.clone());
         match persistence::load_game(&mut w, &mut gs_new) {
             Ok(()) => {
-                self.renderer.upload_map(&self.gl, &w.build_map_rgba());
+                let seed = w.seed;
+                self.renderer.upload_map(&w.build_map_rgba());
+                drop(w);
+                let lod = build_lod_mesh(seed);
+                self.renderer.upload_lod(&lod);
                 gs_new.map_dirty = false;
                 gs_new.screen = Screen::Loading;
                 self.gs = gs_new;
                 self.world_gen = self.world_gen.wrapping_add(1);
-                self.renderer.clear_sections(&self.gl);
+                self.renderer.clear_sections();
                 self.mesher.in_flight.clear();
+                self.mesher.overflow.clear();
                 self.gen_phase = GenPhase::WarmingChunks;
             }
             Err(e) => {
@@ -410,9 +417,10 @@ impl AppState {
         if self.gs.screen == Screen::Loading {
             match &mut self.gen_phase {
                 GenPhase::Running(rx) => {
-                    if let Ok(new_w) = rx.try_recv() {
+                    if let Ok((new_w, lod)) = rx.try_recv() {
                         let map_rgba = new_w.build_map_rgba();
-                        self.renderer.upload_map(&self.gl, &map_rgba);
+                        self.renderer.upload_map(&map_rgba);
+                        self.renderer.upload_lod(&lod);
                         self.gs = GameState::new(&new_w, self.gs.settings.clone());
                         self.gs.screen = Screen::Loading;
                         self.gs.map_dirty = false;
@@ -422,8 +430,8 @@ impl AppState {
                 }
                 GenPhase::WarmingChunks => {
                     load_label = "Chunks werden gebaut (Greedy Meshing)...";
-                    self.schedule_chunks(24);
-                    self.mesher.drain_uploads(&self.gl, &mut self.renderer, self.world_gen, 8.0);
+                    self.schedule_chunks(self.gs.player.x, self.gs.player.z, 192);
+                    self.mesher.drain_uploads(&mut self.renderer, self.world_gen, 12.0, 128);
                     let prog = self.renderer.pending_near(self.gs.player.x, self.gs.player.z);
                     load_prog = 0.4 + prog * 0.6;
                     if prog >= 0.99 {
@@ -433,15 +441,23 @@ impl AppState {
                         self.audio.set_track(Track::Day);
                     }
                 }
-                GenPhase::Idle => {}
+                GenPhase::Idle | GenPhase::MenuRunning(_) => {}
             }
         }
 
-        // Fixed 60 Hz Spiel-Update
+        // Fixed 60 Hz Spiel-Update & 3D-Szene vorbereiten
         let mut view = Mat4::IDENTITY;
         let mut proj = Mat4::IDENTITY;
-        let mut cam_pos = Vec3::ZERO;
+        let mut scene = SceneParams::default();
+        let ui_active = self.gs.screen == Screen::Play && (self.gs.overlay != Overlay::None || self.gs.player.dead);
         if self.gs.screen == Screen::Play {
+            let ui_edges = if ui_active {
+                let e = self.input.save_edges();
+                self.input.clear_edges();
+                Some(e)
+            } else {
+                None
+            };
             self.acc += dt_raw;
             let step = 1.0 / 60.0;
             while self.acc >= step {
@@ -457,19 +473,22 @@ impl AppState {
                     }
                 }
             }
+            if let Some(e) = ui_edges {
+                self.input.restore_edges(e);
+            }
 
-            // Asynchrone Chunks planen & hochladen
-            self.schedule_chunks(6);
-            self.mesher.drain_uploads(&self.gl, &mut self.renderer, self.world_gen, 3.5);
+            // Asynchrone Chunks planen & hochladen (Zero-Stall Mega-Arena!)
+            self.schedule_chunks(self.gs.player.x, self.gs.player.z, 48);
+            self.mesher.drain_uploads(&mut self.renderer, self.world_gen, 4.0, 64);
             self.gc_tick = self.gc_tick.wrapping_add(1);
             if self.gc_tick % 60 == 0 {
-                self.renderer.gc_far_sections(&self.gl, self.gs.player.x, self.gs.player.z);
+                self.renderer.gc_far_sections(self.gs.player.x, self.gs.player.z);
             }
 
             // Minimap aktualisieren falls nötig
             if self.gs.map_dirty && self.gc_tick % 30 == 0 {
                 let rgba = self.world.read().unwrap().build_map_rgba();
-                self.renderer.upload_map(&self.gl, &rgba);
+                self.renderer.upload_map(&rgba);
                 self.gs.map_dirty = false;
             }
 
@@ -504,7 +523,7 @@ impl AppState {
             // Auto-Auflösung
             self.renderer.auto_scale(dt_ms, self.gs.settings.auto_res);
             let scale = (self.gs.settings.res * self.renderer.dyn_scale).clamp(0.45, 1.0);
-            self.renderer.resize_fbo(&self.gl, (self.win_w as f32 * scale) as i32, (self.win_h as f32 * scale) as i32);
+            self.renderer.resize_fbo((self.win_w as f32 * scale) as i32, (self.win_h as f32 * scale) as i32);
 
             // 3D-Szene vorbereiten
             self.renderer.set_time(self.gs.time, self.gs.weather.dark);
@@ -517,18 +536,15 @@ impl AppState {
                 crate::game::bosses::emit_boss(&mut self.gs, &w, &sun, &mut self.renderer.box_opaque, &mut self.renderer.box_trans);
                 self.gs.emit_particles_boxes(&mut self.renderer.box_opaque, &mut self.renderer.box_trans);
 
-                let (cp, v, p) = crate::game::player::compute_camera(&self.gs, self.win_w as f32 / self.win_h.max(1) as f32);
-                cam_pos = cp;
+                let (cp, v, p) = crate::game::player::compute_camera(&self.gs, self.win_w.max(1) as f32 / self.win_h.max(1) as f32);
                 view = v;
                 proj = p;
-                crate::game::weather::emit_rain(&self.gs, &w, cam_pos, self.renderer.time, &mut self.renderer.box_trans);
+                crate::game::weather::emit_rain(&self.gs, &w, cp, self.renderer.time, &mut self.renderer.box_trans);
 
-                // Zielrahmen
                 if let Some(crate::game::AimTarget::Block { x, y, z, .. }) = self.gs.player.target {
                     self.renderer.push_outline(x, y, z, [1.0, 0.9, 0.5], 0.85);
                 }
 
-                // Item-Drop-Sprites
                 for d in &self.gs.drops {
                     if let Some(uv) = self.icons.map.get(d.id.as_str()) {
                         self.renderer.sprites.push(SpriteInstance {
@@ -539,24 +555,40 @@ impl AppState {
                     }
                 }
 
-                let underwater = crate::game::physics::head_in_water(&w, cam_pos.x, cam_pos.y, cam_pos.z);
-                drop(w);
-                self.renderer.render(
-                    &self.gl,
-                    dt_raw,
-                    self.win_w,
-                    self.win_h,
-                    cam_pos,
+                let underwater = crate::game::physics::head_in_water(&w, cp.x, cp.y, cp.z);
+                self.renderer.near_fade = false;
+                scene = SceneParams {
+                    cam_pos: cp,
                     view,
                     proj,
                     underwater,
-                    self.gs.weather.flash,
-                    self.gs.flash,
-                );
+                    lightning_flash: self.gs.weather.flash,
+                    hurt_flash: self.gs.flash,
+                    render_3d: true,
+                };
             }
         } else if self.gs.screen == Screen::Menu {
-            self.renderer.resize_fbo(&self.gl, self.win_w, self.win_h);
-            self.menu_scene.render(&self.gl, &mut self.renderer, dt_raw, self.win_w, self.win_h);
+            if let GenPhase::MenuRunning(rx) = &mut self.gen_phase {
+                if let Ok((new_w, lod)) = rx.try_recv() {
+                    self.menu_scene.sync_world(&new_w);
+                    self.renderer.upload_lod(&lod);
+                    *self.world.write().unwrap() = new_w;
+                    self.gen_phase = GenPhase::Idle;
+                }
+            }
+            if self.menu_scene.world_ready && matches!(self.gen_phase, GenPhase::Idle) {
+                let a = self.menu_scene.anchor();
+                self.schedule_chunks(a.x, a.z, 192);
+                self.mesher.drain_uploads(&mut self.renderer, self.world_gen, 12.0, 128);
+                self.gc_tick = self.gc_tick.wrapping_add(1);
+                if self.gc_tick % 60 == 0 {
+                    self.renderer.gc_far_sections(a.x, a.z);
+                }
+            }
+            self.renderer.resize_fbo(self.win_w, self.win_h);
+            self.renderer.near_fade = true;
+            let w = self.world.read().unwrap();
+            scene = self.menu_scene.prepare(&mut self.renderer, &w, dt_raw, self.win_w, self.win_h);
         }
 
         // Audio abspielen
@@ -566,8 +598,8 @@ impl AppState {
         }
         self.audio.tick(dt_raw);
 
-        // 2D-GPU-UI rendern
-        let (vw, vh) = ui_virtual_size(self.win_w, self.win_h);
+        // 2D-UI aufbauen
+        let (vw, vh) = ui_virtual_size(self.win_w.max(1), self.win_h.max(1));
         self.ui.begin(vw, vh);
         let mut action = MenuAction::None;
         match self.gs.screen {
@@ -575,6 +607,9 @@ impl AppState {
                 draw_loading(&mut self.ui, load_label, load_prog);
             }
             Screen::Menu => {
+                if self.menu_scene.fade > 0.005 {
+                    self.ui.rect(0.0, 0.0, vw, vh, Color::rgba_f(13, 8, 5, self.menu_scene.fade));
+                }
                 match self.gs.overlay {
                     Overlay::Opts => action = draw_options(&mut self.ui, &self.input, &mut self.gs),
                     Overlay::Ctrl => draw_controls(&mut self.ui, &self.input, &mut self.gs),
@@ -596,9 +631,9 @@ impl AppState {
                 } else {
                     match self.gs.overlay {
                         Overlay::None => {}
-                        Overlay::Inv => draw_inventory(&mut self.ui, &self.input, &self.renderer, &self.icons, &mut self.gs),
-                        Overlay::Shop => draw_shop(&mut self.ui, &self.input, &self.renderer, &self.icons, &mut self.gs),
-                        Overlay::Map => draw_map(&mut self.ui, &self.input, &self.renderer, &mut self.gs),
+                        Overlay::Inv => draw_inventory(&mut self.ui, &self.input, &self.icons, &mut self.gs),
+                        Overlay::Shop => draw_shop(&mut self.ui, &self.input, &self.icons, &mut self.gs),
+                        Overlay::Map => draw_map(&mut self.ui, &self.input, &mut self.gs),
                         Overlay::Pause => action = draw_pause(&mut self.ui, &self.input, &mut self.gs),
                         Overlay::Opts => action = draw_options(&mut self.ui, &self.input, &mut self.gs),
                         Overlay::Ctrl => draw_controls(&mut self.ui, &self.input, &mut self.gs),
@@ -608,11 +643,12 @@ impl AppState {
                 }
             }
         }
-        self.ui.flush(&self.gl, self.win_w, self.win_h);
-        if self.gs.screen != Screen::Play {
+        if self.gs.screen != Screen::Play || ui_active {
             self.input.end_tick();
         }
-        let _ = cam_pos;
+
+        // Alles in einem Vulkan-Command-Buffer rendern & präsentieren
+        self.renderer.render_frame(dt_raw, self.win_w, self.win_h, &scene, &self.ui);
 
         // Menü-Aktionen
         match action {
@@ -634,10 +670,12 @@ impl AppState {
             MenuAction::BackToMenu => {
                 let w = self.world.read().unwrap();
                 let _ = persistence::save_game(&w, &self.gs);
+                drop(w);
                 self.has_save = true;
                 self.gs.screen = Screen::Menu;
                 self.gs.overlay = Overlay::None;
                 self.audio.set_track(Track::Menu);
+                self.start_menu_world();
             }
             MenuAction::ApplyGraphics => {
                 self.renderer.bloom_enabled = self.gs.settings.bloom;
@@ -651,15 +689,14 @@ impl AppState {
             }
         }
 
-        let _ = self.gl_surface.swap_buffers(&self.gl_ctx);
         let _ = Sfx::Ui;
         let _ = Duration::from_secs(0);
         false
     }
 
-    fn schedule_chunks(&mut self, max_enqueue: usize) {
-        let pcx = (self.gs.player.x / CS as f32).floor() as i32;
-        let pcz = (self.gs.player.z / CS as f32).floor() as i32;
+    fn schedule_chunks(&mut self, center_x: f32, center_z: f32, max_enqueue: usize) {
+        let pcx = (center_x / CS as f32).floor() as i32;
+        let pcz = (center_z / CS as f32).floor() as i32;
         let mut count = 0usize;
         for &(dx, dz, _) in &self.renderer.spiral {
             let cx = pcx + dx;

@@ -1,4 +1,4 @@
-//! OpenGL-batched Pixel-UI (Holzrahmen, Buttons, Slider, HUD, Inventar, Handel, Karte, Menüs).
+//! Vulkan-batched Pixel-UI (Holzrahmen, Buttons, Slider, HUD, Inventar, Handel, Karte, Menüs).
 
 pub mod hud;
 pub mod inventory;
@@ -6,29 +6,29 @@ pub mod screens;
 
 use crate::data::icons::IconAtlas;
 use crate::data::ui_col;
-use crate::engine::gl_ui::GlUi;
+use crate::engine::vk_ui::{UiTex, VkUi};
 use crate::engine::{Color, Input};
 
-pub fn draw_panel(ui: &mut GlUi, x: f32, y: f32, w: f32, h: f32) {
+pub fn draw_panel(ui: &mut VkUi, x: f32, y: f32, w: f32, h: f32) {
     ui.rect(x, y, w, h, ui_col::WOOD0);
     ui.rect(x + 1.0, y + 1.0, w - 2.0, h - 2.0, ui_col::WOOD3);
     ui.rect(x + 2.0, y + 2.0, w - 4.0, h - 4.0, ui_col::WOOD1);
     ui.rect(x + 2.0, y + 2.0, w - 4.0, 1.0, ui_col::WOOD4);
 }
 
-pub fn draw_slot_bg(ui: &mut GlUi, x: f32, y: f32, s: f32, active: bool, hover: bool) {
+pub fn draw_slot_bg(ui: &mut VkUi, x: f32, y: f32, s: f32, active: bool, hover: bool) {
     ui.rect(x, y, s, s, if active { ui_col::GOLD } else { ui_col::WOOD0 });
     ui.rect(x + 1.0, y + 1.0, s - 2.0, s - 2.0, if hover { ui_col::WOOD3 } else { ui_col::WOOD2 });
     ui.rect(x + 2.0, y + 2.0, s - 4.0, s - 4.0, ui_col::SLOT);
 }
 
-pub fn draw_icon(ui: &mut GlUi, tex: glow::Texture, icons: &IconAtlas, key: &str, x: f32, y: f32, size: f32) {
+pub fn draw_icon(ui: &mut VkUi, icons: &IconAtlas, key: &str, x: f32, y: f32, size: f32) {
     if let Some(uv) = icons.map.get(key) {
-        ui.image_uv(tex, x, y, size, size, uv.u0, uv.v0, uv.u1, uv.v1, Color::WHITE);
+        ui.image_uv(UiTex::Icon, x, y, size, size, uv.u0, uv.v0, uv.u1, uv.v1, Color::WHITE);
     }
 }
 
-pub fn draw_button(ui: &mut GlUi, input: &Input, x: f32, y: f32, w: f32, h: f32, label: &str, accent: bool) -> bool {
+pub fn draw_button(ui: &mut VkUi, input: &Input, x: f32, y: f32, w: f32, h: f32, label: &str, accent: bool) -> bool {
     let hov = input.in_rect(x, y, w, h);
     let bg = if hov {
         ui_col::WOOD3
@@ -45,7 +45,7 @@ pub fn draw_button(ui: &mut GlUi, input: &Input, x: f32, y: f32, w: f32, h: f32,
     hov && input.mouse_lp
 }
 
-pub fn draw_slider(ui: &mut GlUi, input: &Input, x: f32, y: f32, w: f32, label: &str, val: f32, min_v: f32, max_v: f32, fmt: &str) -> (f32, bool) {
+pub fn draw_slider(ui: &mut VkUi, input: &Input, x: f32, y: f32, w: f32, label: &str, val: f32, min_v: f32, max_v: f32, fmt: &str) -> (f32, bool) {
     ui.text(label, x, y, ui_col::INK, 1, 0, Some(ui_col::SHADOW));
     ui.text(fmt, x + w, y, ui_col::GOLD, 1, 2, Some(ui_col::SHADOW));
     let by = y + 10.0;
@@ -66,7 +66,7 @@ pub fn draw_slider(ui: &mut GlUi, input: &Input, x: f32, y: f32, w: f32, label: 
     (val, false)
 }
 
-pub fn draw_toggle(ui: &mut GlUi, input: &Input, x: f32, y: f32, w: f32, label: &str, on: bool) -> bool {
+pub fn draw_toggle(ui: &mut VkUi, input: &Input, x: f32, y: f32, w: f32, label: &str, on: bool) -> bool {
     let txt = if on { "AN" } else { "AUS" };
     ui.text(label, x, y + 2.0, ui_col::INK, 1, 0, Some(ui_col::SHADOW));
     let bw = 32.0;

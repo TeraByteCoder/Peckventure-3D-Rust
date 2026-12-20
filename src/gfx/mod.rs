@@ -1,26 +1,58 @@
-//! OpenGL 3.3 Core 3D-Renderer:
-//! - Terrain (`sampler2DArray` + Greedy-Meshes + Frustum-Culling)
+//! Nativer Vulkan 1.2 3D- & 2D-UI-Renderer (`ash 0.38`):
+//! - Terrain (`sampler2DArray` + GPU-Mipmaps + Greedy-Meshes + Frustum-Culling + Bayer-Near-Fade)
 //! - 1024×1024 Sonnenschatten-Tiefenkarte
 //! - Himmel (Sonne, Mond, Sterne) + Instanced-Wolken
 //! - Instanced-Box-Batching (Figuren, Partikel, Regen, Auswahlrahmen)
 //! - Billboard-Sprite-Batching (Item-Drops)
-//! - HDR-FBO (`RGBA16F`) + Half-Res Bloom (2-Pass Gaussian) + ACES Filmic + Grading!
+//! - HDR (`RGBA16F`) + Half-Res Bloom (2-Pass Gaussian) + ACES Filmic + Grading
+//! - Gebatchtes 2D-Pixel-UI im selben Present-Pass + 2 Frames in Flight + Deferred Disposal!
 
 pub mod menu_scene;
 pub mod models;
-pub mod shaders;
+pub mod vk_arena;
+pub mod vk_ctx;
 
 use crate::data::icons::IconAtlas;
 use crate::data::textures::{TextureAtlas, TSZ};
-use crate::engine::gl_ui::{compile_prog, upload_rgba_tex};
+use crate::engine::vk_ui::{UiTex, UiVert, VkUi};
+use crate::engine::Font;
 use crate::gfx::models::{BoxInstance, SunInfo};
+use crate::gfx::vk_arena::{ArenaAlloc, ArenaKind, GpuArena, PendingCopy};
+use crate::gfx::vk_ctx::{GpuBuffer, GpuImage, Swapchain, VkContext};
+use crate::world::lod::{LodMesh, LodVert, LOD_FOG_FAR};
 use crate::world::mesher::{ChunkVert, MeshData, SectionMesh};
-use crate::world::{sec_coords, CS, NCX, NCZ, WX, WY, WZ};
+use crate::world::{CS, NCX, NCZ, WX, WY, WZ};
+use ash::vk;
 use glam::{Mat4, Vec3, Vec4};
-use glow::HasContext;
 use std::collections::HashMap;
+use std::sync::Arc;
+use winit::window::Window;
 
-const SHADOW_SZ: i32 = 1024;
+const SHADOW_SZ: u32 = 1024;
+const MAX_FRAMES: usize = 2;
+const VERT_ARENA_SIZE: u64 = 128 * 1024 * 1024;  // 128 MB (~8.3M ChunkVerts)
+const IDX16_ARENA_SIZE: u64 = 64 * 1024 * 1024;  // 64 MB (~33M u16 indices)
+const IDX32_ARENA_SIZE: u64 = 16 * 1024 * 1024;  // 16 MB Fallback
+const STAGING_SIZE: u64 = 24 * 1024 * 1024;      // 24 MB pro Frame-in-Flight
+
+const SPV_TERRAIN_VS: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/terrain.vert.spv"));
+const SPV_TERRAIN_FS: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/terrain.frag.spv"));
+const SPV_LOD_VS: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/lod.vert.spv"));
+const SPV_LOD_FS: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/lod.frag.spv"));
+const SPV_DEPTH_VS: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/depth.vert.spv"));
+const SPV_DEPTH_FS: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/depth.frag.spv"));
+const SPV_SKY_VS: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/sky.vert.spv"));
+const SPV_SKY_FS: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/sky.frag.spv"));
+const SPV_BOX_VS: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/box.vert.spv"));
+const SPV_BOX_FS: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/box.frag.spv"));
+const SPV_SPRITE_VS: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/sprite.vert.spv"));
+const SPV_SPRITE_FS: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/sprite.frag.spv"));
+const SPV_FS_QUAD_VS: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/fs_quad.vert.spv"));
+const SPV_BLOOM_BRIGHT_FS: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/bloom_bright.frag.spv"));
+const SPV_BLOOM_BLUR_FS: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/bloom_blur.frag.spv"));
+const SPV_COMPOSITE_FS: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/composite.frag.spv"));
+const SPV_UI_VS: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/ui.vert.spv"));
+const SPV_UI_FS: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/ui.frag.spv"));
 
 #[repr(C)]
 #[derive(Clone, Copy)]
@@ -30,60 +62,99 @@ pub struct SpriteInstance {
     pub col: [f32; 4],
 }
 
+#[derive(Clone, Copy)]
+pub struct SceneParams {
+    pub cam_pos: Vec3,
+    pub view: Mat4,
+    pub proj: Mat4,
+    pub underwater: bool,
+    pub lightning_flash: f32,
+    pub hurt_flash: f32,
+    pub render_3d: bool,
+}
+
+impl Default for SceneParams {
+    fn default() -> Self {
+        Self {
+            cam_pos: Vec3::ZERO,
+            view: Mat4::IDENTITY,
+            proj: Mat4::IDENTITY,
+            underwater: false,
+            lightning_flash: 0.0,
+            hurt_flash: 0.0,
+            render_3d: false,
+        }
+    }
+}
+
+#[repr(C)]
+#[derive(Clone, Copy)]
+struct FrameUbo {
+    view_proj: [[f32; 4]; 4],
+    shadow_m: [[f32; 4]; 4],
+    cam_pos: [f32; 4],
+    sky_col: [f32; 4],
+    amb: [f32; 4],
+    torch: [f32; 4],
+    fog_col: [f32; 4],
+    sun_dir: [f32; 4],
+    params0: [f32; 4], // time, fogFar, under, flash
+    params1: [f32; 4], // shadowOn, nearFade, 0, 0
+}
+
+#[repr(C)]
+#[derive(Clone, Copy)]
+struct TerrainPC {
+    origin: [f32; 3],
+    is_water: i32,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy)]
+struct DepthPC {
+    light_vp: [[f32; 4]; 4],
+    origin: [f32; 4],
+}
+
+#[repr(C)]
+#[derive(Clone, Copy)]
+struct SkyPC {
+    vp_no_trans: [[f32; 4]; 4],
+    zenith: [f32; 4],  // w = night
+    horizon: [f32; 4], // w = time
+    sun_dir: [f32; 4],
+    sun_col: [f32; 4],
+}
+
+#[repr(C)]
+#[derive(Clone, Copy)]
+struct SpritePC {
+    vp: [[f32; 4]; 4],
+    right: [f32; 4],
+    up: [f32; 4],
+}
+
+#[repr(C)]
+#[derive(Clone, Copy)]
+struct UiPC {
+    size: [f32; 2],
+    use_tex: i32,
+    _pad: i32,
+}
+
 pub struct GpuMesh {
-    vao: glow::VertexArray,
-    vbo: glow::Buffer,
-    ibo: glow::Buffer,
-    idx_count: i32,
-    idx_type: u32,
+    vert: ArenaAlloc,
+    idx: ArenaAlloc,
+    idx_kind: ArenaKind,
+    first_vert: i32,
+    first_idx: u32,
+    idx_count: u32,
 }
 
 impl GpuMesh {
-    unsafe fn upload(gl: &glow::Context, data: &MeshData) -> Self {
-        let vao = gl.create_vertex_array().unwrap();
-        let vbo = gl.create_buffer().unwrap();
-        let ibo = gl.create_buffer().unwrap();
-        gl.bind_vertex_array(Some(vao));
-        gl.bind_buffer(glow::ARRAY_BUFFER, Some(vbo));
-        let vbytes = std::slice::from_raw_parts(
-            data.verts.as_ptr() as *const u8,
-            data.verts.len() * std::mem::size_of::<ChunkVert>(),
-        );
-        gl.buffer_data_u8_slice(glow::ARRAY_BUFFER, vbytes, glow::STATIC_DRAW);
-
-        gl.bind_buffer(glow::ELEMENT_ARRAY_BUFFER, Some(ibo));
-        let idx_type = if data.verts.len() <= 65535 {
-            let idx16: Vec<u16> = data.indices.iter().map(|&i| i as u16).collect();
-            let ibytes = std::slice::from_raw_parts(idx16.as_ptr() as *const u8, idx16.len() * 2);
-            gl.buffer_data_u8_slice(glow::ELEMENT_ARRAY_BUFFER, ibytes, glow::STATIC_DRAW);
-            glow::UNSIGNED_SHORT
-        } else {
-            let ibytes = std::slice::from_raw_parts(
-                data.indices.as_ptr() as *const u8,
-                data.indices.len() * std::mem::size_of::<u32>(),
-            );
-            gl.buffer_data_u8_slice(glow::ELEMENT_ARRAY_BUFFER, ibytes, glow::STATIC_DRAW);
-            glow::UNSIGNED_INT
-        };
-
-        let stride = std::mem::size_of::<ChunkVert>() as i32; // 16 bytes
-        gl.enable_vertex_attrib_array(0);
-        gl.vertex_attrib_pointer_f32(0, 4, glow::SHORT, false, stride, 0);
-        gl.enable_vertex_attrib_array(1);
-        gl.vertex_attrib_pointer_f32(1, 2, glow::UNSIGNED_BYTE, false, stride, 8);
-        gl.enable_vertex_attrib_array(2);
-        gl.vertex_attrib_pointer_f32(2, 2, glow::UNSIGNED_BYTE, false, stride, 10);
-        gl.enable_vertex_attrib_array(3);
-        gl.vertex_attrib_pointer_f32(3, 4, glow::UNSIGNED_BYTE, false, stride, 12);
-        gl.bind_vertex_array(None);
-
-        Self { vao, vbo, ibo, idx_count: data.indices.len() as i32, idx_type }
-    }
-
-    unsafe fn dispose(self, gl: &glow::Context) {
-        gl.delete_vertex_array(self.vao);
-        gl.delete_buffer(self.vbo);
-        gl.delete_buffer(self.ibo);
+    fn retire_into(self, retire_allocs: &mut Vec<(u64, ArenaKind, ArenaAlloc)>, epoch: u64) {
+        retire_allocs.push((epoch, ArenaKind::Vert, self.vert));
+        retire_allocs.push((epoch, self.idx_kind, self.idx));
     }
 }
 
@@ -97,10 +168,10 @@ pub struct GpuSection {
 }
 
 impl GpuSection {
-    unsafe fn dispose(self, gl: &glow::Context) {
-        if let Some(m) = self.op { m.dispose(gl); }
-        if let Some(m) = self.cut { m.dispose(gl); }
-        if let Some(m) = self.wat { m.dispose(gl); }
+    fn retire_into(self, retire_allocs: &mut Vec<(u64, ArenaKind, ArenaAlloc)>, epoch: u64) {
+        if let Some(m) = self.op { m.retire_into(retire_allocs, epoch); }
+        if let Some(m) = self.cut { m.retire_into(retire_allocs, epoch); }
+        if let Some(m) = self.wat { m.retire_into(retire_allocs, epoch); }
     }
 }
 
@@ -118,8 +189,8 @@ impl Frustum {
             r3 - r0, // right
             r3 + r1, // bottom
             r3 - r1, // top
-            r3 + r2, // near
-            r3 - r2, // far
+            r2,      // near (Vulkan Z >= 0)
+            r3 - r2, // far  (Vulkan Z <= W)
         ];
         for p in &mut planes {
             let l = Vec3::new(p.x, p.y, p.z).length().max(1e-6);
@@ -142,82 +213,129 @@ impl Frustum {
     }
 }
 
-pub struct GlRenderer {
-    // Texturen
-    pub atlas_tex: glow::Texture,
-    pub icon_tex: glow::Texture,
-    pub map_tex: glow::Texture,
-    // Terrain-Programme
-    terrain_prog: glow::Program,
-    t_vp: glow::UniformLocation,
-    t_origin: glow::UniformLocation,
-    t_time: glow::UniformLocation,
-    t_is_water: glow::UniformLocation,
-    t_cam: glow::UniformLocation,
-    t_sky_col: glow::UniformLocation,
-    t_amb: glow::UniformLocation,
-    t_torch: glow::UniformLocation,
-    t_fog_col: glow::UniformLocation,
-    t_fog_far: glow::UniformLocation,
-    t_under: glow::UniformLocation,
-    t_flash: glow::UniformLocation,
-    t_shadow_on: glow::UniformLocation,
-    t_shadow_m: glow::UniformLocation,
-    t_sun_dir_w: glow::UniformLocation,
-    // Depth-Programm
-    depth_prog: glow::Program,
-    d_vp: glow::UniformLocation,
-    d_origin: glow::UniformLocation,
-    // Sky
-    sky_prog: glow::Program,
-    s_vp: glow::UniformLocation,
-    s_zen: glow::UniformLocation,
-    s_hor: glow::UniformLocation,
-    s_sun_dir: glow::UniformLocation,
-    s_sun_col: glow::UniformLocation,
-    s_night: glow::UniformLocation,
-    s_time: glow::UniformLocation,
-    sky_vao: glow::VertexArray,
-    sky_count: i32,
-    // Instanced Boxes
-    box_prog: glow::Program,
-    b_vp: glow::UniformLocation,
-    b_cam: glow::UniformLocation,
-    b_sun: glow::UniformLocation,
-    b_sky: glow::UniformLocation,
-    b_amb: glow::UniformLocation,
-    b_fog: glow::UniformLocation,
-    b_fog_far: glow::UniformLocation,
-    b_under: glow::UniformLocation,
-    box_vao: glow::VertexArray,
-    box_inst_vbo: glow::Buffer,
-    // Sprites
-    sprite_prog: glow::Program,
-    sp_vp: glow::UniformLocation,
-    sp_right: glow::UniformLocation,
-    sp_up: glow::UniformLocation,
-    sprite_vao: glow::VertexArray,
-    sprite_inst_vbo: glow::Buffer,
-    // Post-processing FBOs
-    empty_vao: glow::VertexArray,
-    bright_prog: glow::Program,
-    br_thresh: glow::UniformLocation,
-    blur_prog: glow::Program,
-    bl_dir: glow::UniformLocation,
-    comp_prog: glow::Program,
-    cp_bloom_str: glow::UniformLocation,
-    cp_vig: glow::UniformLocation,
-    cp_warm: glow::UniformLocation,
-    cp_hurt: glow::UniformLocation,
-    shadow_fbo: glow::Framebuffer,
-    shadow_tex: glow::Texture,
-    hdr_fbo: glow::Framebuffer,
-    hdr_tex: glow::Texture,
-    hdr_rbo: glow::Renderbuffer,
-    bloom_fbo: [glow::Framebuffer; 2],
-    bloom_tex: [glow::Texture; 2],
-    pub fbo_w: i32,
-    pub fbo_h: i32,
+struct FrameSync {
+    cmd: vk::CommandBuffer,
+    fence: vk::Fence,
+    image_avail: vk::Semaphore,
+    ubo: GpuBuffer,
+    ubo_ptr: *mut u8,
+    box_buf: GpuBuffer,
+    box_ptr: *mut u8,
+    sprite_buf: GpuBuffer,
+    sprite_ptr: *mut u8,
+    ui_buf: GpuBuffer,
+    ui_ptr: *mut u8,
+    staging: GpuBuffer,
+    staging_ptr: *mut u8,
+    staging_cursor: u64,
+}
+
+struct PipelinePack {
+    layout: vk::PipelineLayout,
+    pipeline: vk::Pipeline,
+}
+
+impl PipelinePack {
+    unsafe fn destroy(&self, dev: &ash::Device) {
+        dev.destroy_pipeline(self.pipeline, None);
+        dev.destroy_pipeline_layout(self.layout, None);
+    }
+}
+
+struct OffscreenSet {
+    hdr_col: GpuImage,
+    hdr_depth: GpuImage,
+    hdr_fb: vk::Framebuffer,
+    bloom_img: [GpuImage; 2],
+    bloom_fb: [vk::Framebuffer; 2],
+    w: u32,
+    h: u32,
+}
+
+impl OffscreenSet {
+    unsafe fn destroy(&self, dev: &ash::Device) {
+        dev.destroy_framebuffer(self.hdr_fb, None);
+        self.hdr_col.destroy(dev);
+        self.hdr_depth.destroy(dev);
+        for i in 0..2 {
+            dev.destroy_framebuffer(self.bloom_fb[i], None);
+            self.bloom_img[i].destroy(dev);
+        }
+    }
+}
+
+pub struct VkRenderer {
+    ctx: Arc<VkContext>,
+    swapchain: Swapchain,
+    present_fbs: Vec<vk::Framebuffer>,
+    render_finished: Vec<vk::Semaphore>,
+    pub swapchain_dirty: bool,
+    // Render Passes
+    shadow_rp: vk::RenderPass,
+    hdr_rp: vk::RenderPass,
+    bloom_rp: vk::RenderPass,
+    present_rp: vk::RenderPass,
+    // Feste Geometrie & Texturen
+    atlas_tex: GpuImage,
+    atlas_sampler: vk::Sampler,
+    icon_tex: GpuImage,
+    map_tex: GpuImage,
+    font_tex: GpuImage,
+    nearest_sampler: vk::Sampler,
+    linear_sampler: vk::Sampler,
+    shadow_img: GpuImage,
+    shadow_fb: vk::Framebuffer,
+    sky_vbo: GpuBuffer,
+    box_vbo: GpuBuffer,
+    sprite_vbo: GpuBuffer,
+    offscreen: OffscreenSet,
+    // Descriptors
+    desc_pool: vk::DescriptorPool,
+    terrain_dsl: vk::DescriptorSetLayout,
+    depth_dsl: vk::DescriptorSetLayout,
+    box_dsl: vk::DescriptorSetLayout,
+    single_tex_dsl: vk::DescriptorSetLayout,
+    comp_dsl: vk::DescriptorSetLayout,
+    terrain_sets: [vk::DescriptorSet; MAX_FRAMES],
+    box_sets: [vk::DescriptorSet; MAX_FRAMES],
+    depth_set: vk::DescriptorSet,
+    sprite_set: vk::DescriptorSet,
+    bright_set: vk::DescriptorSet,
+    blur_sets: [vk::DescriptorSet; 2],
+    comp_set: vk::DescriptorSet,
+    ui_sets: [vk::DescriptorSet; 3], // Font, Icon, Map
+    // Pipelines
+    depth_pipe: PipelinePack,
+    sky_pipe: PipelinePack,
+    terrain_op_pipe: PipelinePack,
+    terrain_cut_pipe: PipelinePack,
+    terrain_wat_pipe: PipelinePack,
+    lod_pipe: PipelinePack,
+    box_op_pipe: PipelinePack,
+    box_tr_pipe: PipelinePack,
+    sprite_pipe: PipelinePack,
+    bright_pipe: PipelinePack,
+    blur_pipe: PipelinePack,
+    comp_pipe: PipelinePack,
+    ui_pipe: PipelinePack,
+    // Sync & Frames
+    frames: [FrameSync; MAX_FRAMES],
+    frame_idx: usize,
+    frame_waited: bool,
+    epoch: u64,
+    retire: Vec<(u64, GpuBuffer)>,
+    // GPU Mega-Arenas für Chunk-Geometrie (Zero-Stall Uploads!)
+    vert_arena: GpuArena,
+    idx16_arena: GpuArena,
+    idx32_arena: GpuArena,
+    retire_allocs: Vec<(u64, ArenaKind, ArenaAlloc)>,
+    pending_copies: Vec<PendingCopy>,
+    // Voxy-ähnliches Fern-LOD-Mesh (~3000 Blöcke Sichtweite, 1 Draw Call!)
+    lod_vbo: Option<GpuBuffer>,
+    lod_ibo: Option<GpuBuffer>,
+    lod_idx_count: u32,
+    pub lod_cells: usize,
+    pub lod_enabled: bool,
     // Chunks
     pub sections: HashMap<usize, GpuSection>,
     pub spiral: Vec<(i32, i32, i32)>,
@@ -227,6 +345,7 @@ pub struct GlRenderer {
     pub rd: f32,
     pub bloom_enabled: bool,
     pub shadows_enabled: bool,
+    pub near_fade: bool,
     pub dyn_scale: f32,
     ft_ema: f32,
     ft_n: u32,
@@ -249,214 +368,486 @@ pub struct GlRenderer {
     pub box_opaque: Vec<BoxInstance>,
     pub box_trans: Vec<BoxInstance>,
     pub sprites: Vec<SpriteInstance>,
+    target_fbo_w: u32,
+    target_fbo_h: u32,
 }
 
-impl GlRenderer {
-    pub fn new(gl: &glow::Context, atlas: &TextureAtlas, icons: &IconAtlas, win_w: i32, win_h: i32) -> Self {
-        unsafe {
-            // 1. 2D-Array-Textur (sRGB für lineares Licht, GL_REPEAT für Greedy-Quads!)
-            let atlas_tex = gl.create_texture().unwrap();
-            gl.bind_texture(glow::TEXTURE_2D_ARRAY, Some(atlas_tex));
-            gl.tex_parameter_i32(glow::TEXTURE_2D_ARRAY, glow::TEXTURE_MIN_FILTER, glow::NEAREST_MIPMAP_LINEAR as i32);
-            gl.tex_parameter_i32(glow::TEXTURE_2D_ARRAY, glow::TEXTURE_MAG_FILTER, glow::NEAREST as i32);
-            gl.tex_parameter_i32(glow::TEXTURE_2D_ARRAY, glow::TEXTURE_WRAP_S, glow::REPEAT as i32);
-            gl.tex_parameter_i32(glow::TEXTURE_2D_ARRAY, glow::TEXTURE_WRAP_T, glow::REPEAT as i32);
-            let count = atlas.textures.len() as i32;
-            gl.tex_image_3d(
-                glow::TEXTURE_2D_ARRAY,
-                0,
-                glow::SRGB8_ALPHA8 as i32,
-                TSZ as i32,
-                TSZ as i32,
-                count,
-                0,
-                glow::RGBA,
-                glow::UNSIGNED_BYTE,
-                Some(&atlas.gl_data),
+impl VkRenderer {
+    pub fn new(window: &Window, atlas: &TextureAtlas, icons: &IconAtlas, font: &Font, win_w: i32, win_h: i32) -> Self {
+        let ctx = Arc::new(VkContext::new(window));
+        let dev = &ctx.device;
+        let w = win_w.max(1) as u32;
+        let h = win_h.max(1) as u32;
+        let swapchain = ctx.create_swapchain(w, h, vk::SwapchainKHR::null());
+
+        let shadow_rp = create_depth_render_pass(dev, ctx.depth_format);
+        let hdr_rp = create_hdr_render_pass(dev, ctx.depth_format);
+        let bloom_rp = create_color_render_pass(dev, vk::Format::R16G16B16A16_SFLOAT, vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL, vk::AttachmentLoadOp::DONT_CARE);
+        let present_rp = create_color_render_pass(dev, swapchain.format, vk::ImageLayout::PRESENT_SRC_KHR, vk::AttachmentLoadOp::DONT_CARE);
+
+        let present_fbs = create_present_framebuffers(dev, present_rp, &swapchain);
+        let render_finished = create_semaphores(dev, swapchain.images.len());
+
+        // Texturen & Sampler
+        let atlas_tex = ctx.upload_image_2d_array_mipmapped(
+            TSZ as u32,
+            TSZ as u32,
+            atlas.textures.len() as u32,
+            vk::Format::R8G8B8A8_SRGB,
+            &atlas.gl_data,
+        );
+        let max_mip = (TSZ as f32).log2().floor();
+        let atlas_sampler = ctx.create_sampler(
+            vk::Filter::NEAREST,
+            vk::Filter::NEAREST,
+            vk::SamplerMipmapMode::LINEAR,
+            vk::SamplerAddressMode::REPEAT,
+            max_mip,
+        );
+        let icon_tex = ctx.upload_image_2d(icons.w as u32, icons.h as u32, vk::Format::R8G8B8A8_UNORM, &icons.rgba);
+        let map_init = vec![26u8; WX * WZ * 4];
+        let map_tex = ctx.upload_image_2d(WX as u32, WZ as u32, vk::Format::R8G8B8A8_UNORM, &map_init);
+        let font_tex = ctx.upload_image_2d(font.atlas_w as u32, font.atlas_h as u32, vk::Format::R8G8B8A8_UNORM, &font.atlas_rgba);
+        let nearest_sampler = ctx.create_sampler(
+            vk::Filter::NEAREST,
+            vk::Filter::NEAREST,
+            vk::SamplerMipmapMode::NEAREST,
+            vk::SamplerAddressMode::CLAMP_TO_EDGE,
+            0.0,
+        );
+        let linear_sampler = ctx.create_sampler(
+            vk::Filter::LINEAR,
+            vk::Filter::LINEAR,
+            vk::SamplerMipmapMode::NEAREST,
+            vk::SamplerAddressMode::CLAMP_TO_EDGE,
+            0.0,
+        );
+
+        let shadow_img = ctx.create_image(
+            SHADOW_SZ,
+            SHADOW_SZ,
+            1,
+            1,
+            ctx.depth_format,
+            vk::ImageUsageFlags::DEPTH_STENCIL_ATTACHMENT | vk::ImageUsageFlags::SAMPLED,
+            vk::ImageAspectFlags::DEPTH,
+            vk::ImageViewType::TYPE_2D,
+        );
+        ctx.immediate_submit(|dev, cmd| unsafe {
+            vk_ctx::barrier_image(
+                dev, cmd, shadow_img.img,
+                vk::ImageLayout::UNDEFINED,
+                vk::ImageLayout::DEPTH_STENCIL_READ_ONLY_OPTIMAL,
+                vk::ImageAspectFlags::DEPTH,
+                0, 1, 0, 1,
             );
-            gl.generate_mipmap(glow::TEXTURE_2D_ARRAY);
+        });
+        let shadow_fb = unsafe {
+            let info = vk::FramebufferCreateInfo::default()
+                .render_pass(shadow_rp)
+                .attachments(std::slice::from_ref(&shadow_img.view))
+                .width(SHADOW_SZ)
+                .height(SHADOW_SZ)
+                .layers(1);
+            dev.create_framebuffer(&info, None).unwrap()
+        };
 
-            let icon_tex = upload_rgba_tex(gl, icons.w as i32, icons.h as i32, &icons.rgba);
-            let map_rgba = vec![26u8; WX * WZ * 4];
-            let map_tex = upload_rgba_tex(gl, WX as i32, WZ as i32, &map_rgba);
+        let offscreen = create_offscreen(&ctx, hdr_rp, bloom_rp, w, h);
 
-            // 2. Shader kompilieren
-            let terrain_prog = compile_prog(gl, shaders::TERRAIN_VS, shaders::TERRAIN_FS);
-            gl.use_program(Some(terrain_prog));
-            gl.uniform_1_i32(gl.get_uniform_location(terrain_prog, "uTex").as_ref(), 0);
-            gl.uniform_1_i32(gl.get_uniform_location(terrain_prog, "uShadowMap").as_ref(), 1);
+        // Statische Geometrien
+        let sky_verts: Vec<f32> = CUBE_VERTS.iter().flat_map(|v| [v[0], v[1], v[2]]).collect();
+        let sky_vbo = ctx.upload_device_buffer(as_bytes(&sky_verts), vk::BufferUsageFlags::VERTEX_BUFFER);
+        let box_vbo = ctx.upload_device_buffer(as_bytes(CUBE_VERTS), vk::BufferUsageFlags::VERTEX_BUFFER);
+        let sprite_corners: &[[f32; 2]] = &[
+            [-0.5, -0.5], [0.5, -0.5], [0.5, 0.5],
+            [-0.5, -0.5], [0.5, 0.5], [-0.5, 0.5],
+        ];
+        let sprite_vbo = ctx.upload_device_buffer(as_bytes(sprite_corners), vk::BufferUsageFlags::VERTEX_BUFFER);
 
-            let depth_prog = compile_prog(gl, shaders::DEPTH_VS, shaders::DEPTH_FS);
-            gl.use_program(Some(depth_prog));
-            gl.uniform_1_i32(gl.get_uniform_location(depth_prog, "uTex").as_ref(), 0);
+        // Descriptor Set Layouts
+        let terrain_dsl = create_dsl(dev, &[
+            (0, vk::DescriptorType::COMBINED_IMAGE_SAMPLER, vk::ShaderStageFlags::FRAGMENT),
+            (1, vk::DescriptorType::COMBINED_IMAGE_SAMPLER, vk::ShaderStageFlags::FRAGMENT),
+            (2, vk::DescriptorType::UNIFORM_BUFFER, vk::ShaderStageFlags::VERTEX | vk::ShaderStageFlags::FRAGMENT),
+        ]);
+        let depth_dsl = create_dsl(dev, &[
+            (0, vk::DescriptorType::COMBINED_IMAGE_SAMPLER, vk::ShaderStageFlags::FRAGMENT),
+        ]);
+        let box_dsl = create_dsl(dev, &[
+            (0, vk::DescriptorType::UNIFORM_BUFFER, vk::ShaderStageFlags::VERTEX | vk::ShaderStageFlags::FRAGMENT),
+        ]);
+        let single_tex_dsl = create_dsl(dev, &[
+            (0, vk::DescriptorType::COMBINED_IMAGE_SAMPLER, vk::ShaderStageFlags::FRAGMENT),
+        ]);
+        let comp_dsl = create_dsl(dev, &[
+            (0, vk::DescriptorType::COMBINED_IMAGE_SAMPLER, vk::ShaderStageFlags::FRAGMENT),
+            (1, vk::DescriptorType::COMBINED_IMAGE_SAMPLER, vk::ShaderStageFlags::FRAGMENT),
+        ]);
 
-            let sky_prog = compile_prog(gl, shaders::SKY_VS, shaders::SKY_FS);
-            let box_prog = compile_prog(gl, shaders::BOX_VS, shaders::BOX_FS);
-            let sprite_prog = compile_prog(gl, shaders::SPRITE_VS, shaders::SPRITE_FS);
-            gl.use_program(Some(sprite_prog));
-            gl.uniform_1_i32(gl.get_uniform_location(sprite_prog, "uTex").as_ref(), 0);
+        // Descriptor Pool
+        let pool_sizes = [
+            vk::DescriptorPoolSize { ty: vk::DescriptorType::COMBINED_IMAGE_SAMPLER, descriptor_count: 24 },
+            vk::DescriptorPoolSize { ty: vk::DescriptorType::UNIFORM_BUFFER, descriptor_count: 8 },
+        ];
+        let desc_pool = unsafe {
+            let info = vk::DescriptorPoolCreateInfo::default()
+                .max_sets(20)
+                .pool_sizes(&pool_sizes);
+            dev.create_descriptor_pool(&info, None).unwrap()
+        };
 
-            let bright_prog = compile_prog(gl, shaders::FS_QUAD_VS, shaders::BLOOM_BRIGHT_FS);
-            let blur_prog = compile_prog(gl, shaders::FS_QUAD_VS, shaders::BLOOM_BLUR_FS);
-            let comp_prog = compile_prog(gl, shaders::FS_QUAD_VS, shaders::COMPOSITE_FS);
-            gl.use_program(Some(comp_prog));
-            gl.uniform_1_i32(gl.get_uniform_location(comp_prog, "uScene").as_ref(), 0);
-            gl.uniform_1_i32(gl.get_uniform_location(comp_prog, "uBloom").as_ref(), 1);
+        let terrain_sets = [alloc_set(dev, desc_pool, terrain_dsl), alloc_set(dev, desc_pool, terrain_dsl)];
+        let box_sets = [alloc_set(dev, desc_pool, box_dsl), alloc_set(dev, desc_pool, box_dsl)];
+        let depth_set = alloc_set(dev, desc_pool, depth_dsl);
+        let sprite_set = alloc_set(dev, desc_pool, single_tex_dsl);
+        let bright_set = alloc_set(dev, desc_pool, single_tex_dsl);
+        let blur_sets = [alloc_set(dev, desc_pool, single_tex_dsl), alloc_set(dev, desc_pool, single_tex_dsl)];
+        let comp_set = alloc_set(dev, desc_pool, comp_dsl);
+        let ui_sets = [
+            alloc_set(dev, desc_pool, single_tex_dsl),
+            alloc_set(dev, desc_pool, single_tex_dsl),
+            alloc_set(dev, desc_pool, single_tex_dsl),
+        ];
 
-            // 3. Geometrien (Sky-Box, Unit-Box mit Normalen, Sprite-Quad, Empty-VAO)
-            let (sky_vao, sky_count) = make_sky_cube(gl);
-            let (box_vao, box_inst_vbo) = make_instanced_box(gl);
-            let (sprite_vao, sprite_inst_vbo) = make_instanced_sprite(gl);
-            let empty_vao = gl.create_vertex_array().unwrap();
+        // Frames in Flight
+        let frames = [
+            create_frame_sync(&ctx),
+            create_frame_sync(&ctx),
+        ];
 
-            // 4. Schattenkarte FBO
-            let shadow_tex = gl.create_texture().unwrap();
-            gl.bind_texture(glow::TEXTURE_2D, Some(shadow_tex));
-            gl.tex_image_2d(
-                glow::TEXTURE_2D,
-                0,
-                glow::DEPTH_COMPONENT24 as i32,
-                SHADOW_SZ,
-                SHADOW_SZ,
-                0,
-                glow::DEPTH_COMPONENT,
-                glow::UNSIGNED_INT,
-                None,
-            );
-            gl.tex_parameter_i32(glow::TEXTURE_2D, glow::TEXTURE_MIN_FILTER, glow::NEAREST as i32);
-            gl.tex_parameter_i32(glow::TEXTURE_2D, glow::TEXTURE_MAG_FILTER, glow::NEAREST as i32);
-            gl.tex_parameter_i32(glow::TEXTURE_2D, glow::TEXTURE_WRAP_S, glow::CLAMP_TO_EDGE as i32);
-            gl.tex_parameter_i32(glow::TEXTURE_2D, glow::TEXTURE_WRAP_T, glow::CLAMP_TO_EDGE as i32);
-            let shadow_fbo = gl.create_framebuffer().unwrap();
-            gl.bind_framebuffer(glow::FRAMEBUFFER, Some(shadow_fbo));
-            gl.framebuffer_texture_2d(glow::FRAMEBUFFER, glow::DEPTH_ATTACHMENT, glow::TEXTURE_2D, Some(shadow_tex), 0);
-            gl.draw_buffer(glow::NONE);
-            gl.read_buffer(glow::NONE);
-            gl.bind_framebuffer(glow::FRAMEBUFFER, None);
+        // Statische Descriptors befüllen
+        for i in 0..MAX_FRAMES {
+            write_img_desc(dev, terrain_sets[i], 0, atlas_tex.view, atlas_sampler);
+            write_img_desc_layout(dev, terrain_sets[i], 1, shadow_img.view, nearest_sampler, vk::ImageLayout::DEPTH_STENCIL_READ_ONLY_OPTIMAL);
+            write_ubo_desc(dev, terrain_sets[i], 2, frames[i].ubo.buf, std::mem::size_of::<FrameUbo>() as u64);
+            write_ubo_desc(dev, box_sets[i], 0, frames[i].ubo.buf, std::mem::size_of::<FrameUbo>() as u64);
+        }
+        write_img_desc(dev, depth_set, 0, atlas_tex.view, atlas_sampler);
+        write_img_desc(dev, sprite_set, 0, icon_tex.view, nearest_sampler);
+        write_img_desc(dev, ui_sets[0], 0, font_tex.view, nearest_sampler);
+        write_img_desc(dev, ui_sets[1], 0, icon_tex.view, nearest_sampler);
+        write_img_desc(dev, ui_sets[2], 0, map_tex.view, nearest_sampler);
+        update_offscreen_descs(dev, &offscreen, linear_sampler, bright_set, blur_sets, comp_set);
 
-            // 5. HDR + Bloom FBOs
-            let fbo_w = win_w.max(1);
-            let fbo_h = win_h.max(1);
-            let (hdr_fbo, hdr_tex, hdr_rbo) = make_hdr_fbo(gl, fbo_w, fbo_h);
-            let (bf0, bt0) = make_color_fbo(gl, (fbo_w / 2).max(1), (fbo_h / 2).max(1));
-            let (bf1, bt1) = make_color_fbo(gl, (fbo_w / 2).max(1), (fbo_h / 2).max(1));
+        // Pipelines erstellen
+        let chunk_bindings = [vk::VertexInputBindingDescription {
+            binding: 0,
+            stride: std::mem::size_of::<ChunkVert>() as u32,
+            input_rate: vk::VertexInputRate::VERTEX,
+        }];
+        let chunk_attrs = [
+            vk::VertexInputAttributeDescription { location: 0, binding: 0, format: vk::Format::R16G16B16A16_SINT, offset: 0 },
+            vk::VertexInputAttributeDescription { location: 1, binding: 0, format: vk::Format::R8G8_UINT, offset: 8 },
+            vk::VertexInputAttributeDescription { location: 2, binding: 0, format: vk::Format::R8G8_UINT, offset: 10 },
+            vk::VertexInputAttributeDescription { location: 3, binding: 0, format: vk::Format::R8G8B8A8_UINT, offset: 12 },
+        ];
 
-            // 6. Prozedurale Wolken-Zellen
-            let mut cloud_cells = Vec::new();
-            let n = 64i32;
-            for z in 0..n {
-                for x in 0..n {
-                    let fx = x as f32;
-                    let fz = z as f32;
-                    let v = (fx * 0.37).sin() * (fz * 0.29).cos()
-                        + ((fx + fz) * 0.13).sin() * 0.8
-                        + (fx * 0.11 - fz * 0.21).cos() * 0.6;
-                    if v > 0.9 {
-                        cloud_cells.push([(x - n / 2) as f32 * 12.0, (z - n / 2) as f32 * 12.0]);
-                    }
+        let depth_pipe = build_pipeline(
+            &ctx, shadow_rp, SPV_DEPTH_VS, SPV_DEPTH_FS,
+            &[depth_dsl],
+            Some((vk::ShaderStageFlags::VERTEX, std::mem::size_of::<DepthPC>() as u32)),
+            &chunk_bindings, &chunk_attrs,
+            vk::CullModeFlags::NONE, true, true, vk::CompareOp::LESS, false, true, false,
+        );
+        let terrain_op_pipe = build_pipeline(
+            &ctx, hdr_rp, SPV_TERRAIN_VS, SPV_TERRAIN_FS,
+            &[terrain_dsl],
+            Some((vk::ShaderStageFlags::VERTEX | vk::ShaderStageFlags::FRAGMENT, std::mem::size_of::<TerrainPC>() as u32)),
+            &chunk_bindings, &chunk_attrs,
+            vk::CullModeFlags::BACK, true, true, vk::CompareOp::LESS_OR_EQUAL, false, false, false,
+        );
+        let terrain_cut_pipe = build_pipeline(
+            &ctx, hdr_rp, SPV_TERRAIN_VS, SPV_TERRAIN_FS,
+            &[terrain_dsl],
+            Some((vk::ShaderStageFlags::VERTEX | vk::ShaderStageFlags::FRAGMENT, std::mem::size_of::<TerrainPC>() as u32)),
+            &chunk_bindings, &chunk_attrs,
+            vk::CullModeFlags::NONE, true, true, vk::CompareOp::LESS_OR_EQUAL, false, false, false,
+        );
+        let terrain_wat_pipe = build_pipeline(
+            &ctx, hdr_rp, SPV_TERRAIN_VS, SPV_TERRAIN_FS,
+            &[terrain_dsl],
+            Some((vk::ShaderStageFlags::VERTEX | vk::ShaderStageFlags::FRAGMENT, std::mem::size_of::<TerrainPC>() as u32)),
+            &chunk_bindings, &chunk_attrs,
+            vk::CullModeFlags::NONE, true, false, vk::CompareOp::LESS_OR_EQUAL, true, false, false,
+        );
+
+        let lod_bindings = [vk::VertexInputBindingDescription {
+            binding: 0,
+            stride: std::mem::size_of::<LodVert>() as u32,
+            input_rate: vk::VertexInputRate::VERTEX,
+        }];
+        let lod_attrs = [
+            vk::VertexInputAttributeDescription { location: 0, binding: 0, format: vk::Format::R32G32B32_SFLOAT, offset: 0 },
+            vk::VertexInputAttributeDescription { location: 1, binding: 0, format: vk::Format::R8G8B8A8_UNORM, offset: 12 },
+        ];
+        let lod_pipe = build_pipeline(
+            &ctx, hdr_rp, SPV_LOD_VS, SPV_LOD_FS,
+            &[box_dsl], None,
+            &lod_bindings, &lod_attrs,
+            vk::CullModeFlags::BACK, true, true, vk::CompareOp::LESS_OR_EQUAL, false, false, false,
+        );
+
+        let sky_bindings = [vk::VertexInputBindingDescription { binding: 0, stride: 12, input_rate: vk::VertexInputRate::VERTEX }];
+        let sky_attrs = [vk::VertexInputAttributeDescription { location: 0, binding: 0, format: vk::Format::R32G32B32_SFLOAT, offset: 0 }];
+        let sky_pipe = build_pipeline(
+            &ctx, hdr_rp, SPV_SKY_VS, SPV_SKY_FS,
+            &[],
+            Some((vk::ShaderStageFlags::VERTEX | vk::ShaderStageFlags::FRAGMENT, std::mem::size_of::<SkyPC>() as u32)),
+            &sky_bindings, &sky_attrs,
+            vk::CullModeFlags::NONE, true, false, vk::CompareOp::LESS_OR_EQUAL, false, false, false,
+        );
+
+        let box_bindings = [
+            vk::VertexInputBindingDescription { binding: 0, stride: 24, input_rate: vk::VertexInputRate::VERTEX },
+            vk::VertexInputBindingDescription { binding: 1, stride: std::mem::size_of::<BoxInstance>() as u32, input_rate: vk::VertexInputRate::INSTANCE },
+        ];
+        let box_attrs = [
+            vk::VertexInputAttributeDescription { location: 0, binding: 0, format: vk::Format::R32G32B32_SFLOAT, offset: 0 },
+            vk::VertexInputAttributeDescription { location: 1, binding: 0, format: vk::Format::R32G32B32_SFLOAT, offset: 12 },
+            vk::VertexInputAttributeDescription { location: 2, binding: 1, format: vk::Format::R32G32B32A32_SFLOAT, offset: 0 },
+            vk::VertexInputAttributeDescription { location: 3, binding: 1, format: vk::Format::R32G32B32A32_SFLOAT, offset: 16 },
+            vk::VertexInputAttributeDescription { location: 4, binding: 1, format: vk::Format::R32G32B32A32_SFLOAT, offset: 32 },
+            vk::VertexInputAttributeDescription { location: 5, binding: 1, format: vk::Format::R32G32B32A32_SFLOAT, offset: 48 },
+            vk::VertexInputAttributeDescription { location: 6, binding: 1, format: vk::Format::R32G32B32A32_SFLOAT, offset: 64 },
+            vk::VertexInputAttributeDescription { location: 7, binding: 1, format: vk::Format::R32G32B32A32_SFLOAT, offset: 80 },
+        ];
+        let box_op_pipe = build_pipeline(
+            &ctx, hdr_rp, SPV_BOX_VS, SPV_BOX_FS,
+            &[box_dsl], None,
+            &box_bindings, &box_attrs,
+            vk::CullModeFlags::BACK, true, true, vk::CompareOp::LESS_OR_EQUAL, false, false, false,
+        );
+        let box_tr_pipe = build_pipeline(
+            &ctx, hdr_rp, SPV_BOX_VS, SPV_BOX_FS,
+            &[box_dsl], None,
+            &box_bindings, &box_attrs,
+            vk::CullModeFlags::BACK, true, false, vk::CompareOp::LESS_OR_EQUAL, true, false, false,
+        );
+
+        let sp_bindings = [
+            vk::VertexInputBindingDescription { binding: 0, stride: 8, input_rate: vk::VertexInputRate::VERTEX },
+            vk::VertexInputBindingDescription { binding: 1, stride: std::mem::size_of::<SpriteInstance>() as u32, input_rate: vk::VertexInputRate::INSTANCE },
+        ];
+        let sp_attrs = [
+            vk::VertexInputAttributeDescription { location: 0, binding: 0, format: vk::Format::R32G32_SFLOAT, offset: 0 },
+            vk::VertexInputAttributeDescription { location: 1, binding: 1, format: vk::Format::R32G32B32A32_SFLOAT, offset: 0 },
+            vk::VertexInputAttributeDescription { location: 2, binding: 1, format: vk::Format::R32G32B32A32_SFLOAT, offset: 16 },
+            vk::VertexInputAttributeDescription { location: 3, binding: 1, format: vk::Format::R32G32B32A32_SFLOAT, offset: 32 },
+        ];
+        let sprite_pipe = build_pipeline(
+            &ctx, hdr_rp, SPV_SPRITE_VS, SPV_SPRITE_FS,
+            &[single_tex_dsl],
+            Some((vk::ShaderStageFlags::VERTEX, std::mem::size_of::<SpritePC>() as u32)),
+            &sp_bindings, &sp_attrs,
+            vk::CullModeFlags::NONE, true, false, vk::CompareOp::LESS_OR_EQUAL, true, false, false,
+        );
+
+        let bright_pipe = build_pipeline(
+            &ctx, bloom_rp, SPV_FS_QUAD_VS, SPV_BLOOM_BRIGHT_FS,
+            &[single_tex_dsl],
+            Some((vk::ShaderStageFlags::FRAGMENT, 4)),
+            &[], &[],
+            vk::CullModeFlags::NONE, false, false, vk::CompareOp::ALWAYS, false, false, false,
+        );
+        let blur_pipe = build_pipeline(
+            &ctx, bloom_rp, SPV_FS_QUAD_VS, SPV_BLOOM_BLUR_FS,
+            &[single_tex_dsl],
+            Some((vk::ShaderStageFlags::FRAGMENT, 8)),
+            &[], &[],
+            vk::CullModeFlags::NONE, false, false, vk::CompareOp::ALWAYS, false, false, false,
+        );
+        let comp_pipe = build_pipeline(
+            &ctx, present_rp, SPV_FS_QUAD_VS, SPV_COMPOSITE_FS,
+            &[comp_dsl],
+            Some((vk::ShaderStageFlags::FRAGMENT, 16)),
+            &[], &[],
+            vk::CullModeFlags::NONE, false, false, vk::CompareOp::ALWAYS, false, false, false,
+        );
+
+        let ui_bindings = [vk::VertexInputBindingDescription {
+            binding: 0,
+            stride: std::mem::size_of::<UiVert>() as u32,
+            input_rate: vk::VertexInputRate::VERTEX,
+        }];
+        let ui_attrs = [
+            vk::VertexInputAttributeDescription { location: 0, binding: 0, format: vk::Format::R32G32_SFLOAT, offset: 0 },
+            vk::VertexInputAttributeDescription { location: 1, binding: 0, format: vk::Format::R32G32_SFLOAT, offset: 8 },
+            vk::VertexInputAttributeDescription { location: 2, binding: 0, format: vk::Format::R8G8B8A8_UNORM, offset: 16 },
+        ];
+        let ui_pipe = build_pipeline(
+            &ctx, present_rp, SPV_UI_VS, SPV_UI_FS,
+            &[single_tex_dsl],
+            Some((vk::ShaderStageFlags::VERTEX | vk::ShaderStageFlags::FRAGMENT, std::mem::size_of::<UiPC>() as u32)),
+            &ui_bindings, &ui_attrs,
+            vk::CullModeFlags::NONE, false, false, vk::CompareOp::ALWAYS, true, false, true,
+        );
+
+        // Prozedurale Wolken-Zellen
+        let mut cloud_cells = Vec::new();
+        let n = 64i32;
+        for z in 0..n {
+            for x in 0..n {
+                let fx = x as f32;
+                let fz = z as f32;
+                let v = (fx * 0.37).sin() * (fz * 0.29).cos()
+                    + ((fx + fz) * 0.13).sin() * 0.8
+                    + (fx * 0.11 - fz * 0.21).cos() * 0.6;
+                if v > 0.9 {
+                    cloud_cells.push([(x - n / 2) as f32 * 12.0, (z - n / 2) as f32 * 12.0]);
                 }
             }
+        }
 
-            let mut r = Self {
-                atlas_tex,
-                icon_tex,
-                map_tex,
-                terrain_prog,
-                t_vp: gl.get_uniform_location(terrain_prog, "uViewProj").unwrap(),
-                t_origin: gl.get_uniform_location(terrain_prog, "uChunkOrigin").unwrap(),
-                t_time: gl.get_uniform_location(terrain_prog, "uTime").unwrap(),
-                t_is_water: gl.get_uniform_location(terrain_prog, "uIsWater").unwrap(),
-                t_cam: gl.get_uniform_location(terrain_prog, "uCamPos").unwrap(),
-                t_sky_col: gl.get_uniform_location(terrain_prog, "uSkyCol").unwrap(),
-                t_amb: gl.get_uniform_location(terrain_prog, "uAmb").unwrap(),
-                t_torch: gl.get_uniform_location(terrain_prog, "uTorch").unwrap(),
-                t_fog_col: gl.get_uniform_location(terrain_prog, "uFogCol").unwrap(),
-                t_fog_far: gl.get_uniform_location(terrain_prog, "uFogFar").unwrap(),
-                t_under: gl.get_uniform_location(terrain_prog, "uUnder").unwrap(),
-                t_flash: gl.get_uniform_location(terrain_prog, "uFlash").unwrap(),
-                t_shadow_on: gl.get_uniform_location(terrain_prog, "uShadowOn").unwrap(),
-                t_shadow_m: gl.get_uniform_location(terrain_prog, "uShadowM").unwrap(),
-                t_sun_dir_w: gl.get_uniform_location(terrain_prog, "uSunDirW").unwrap(),
-                depth_prog,
-                d_vp: gl.get_uniform_location(depth_prog, "uLightVP").unwrap(),
-                d_origin: gl.get_uniform_location(depth_prog, "uChunkOrigin").unwrap(),
-                sky_prog,
-                s_vp: gl.get_uniform_location(sky_prog, "uViewProjNoTrans").unwrap(),
-                s_zen: gl.get_uniform_location(sky_prog, "uZenith").unwrap(),
-                s_hor: gl.get_uniform_location(sky_prog, "uHorizon").unwrap(),
-                s_sun_dir: gl.get_uniform_location(sky_prog, "uSunDir").unwrap(),
-                s_sun_col: gl.get_uniform_location(sky_prog, "uSunCol").unwrap(),
-                s_night: gl.get_uniform_location(sky_prog, "uNight").unwrap(),
-                s_time: gl.get_uniform_location(sky_prog, "uTime").unwrap(),
-                sky_vao,
-                sky_count,
-                box_prog,
-                b_vp: gl.get_uniform_location(box_prog, "uViewProj").unwrap(),
-                b_cam: gl.get_uniform_location(box_prog, "uCamPos").unwrap(),
-                b_sun: gl.get_uniform_location(box_prog, "uSunDir").unwrap(),
-                b_sky: gl.get_uniform_location(box_prog, "uSkyCol").unwrap(),
-                b_amb: gl.get_uniform_location(box_prog, "uAmb").unwrap(),
-                b_fog: gl.get_uniform_location(box_prog, "uFogCol").unwrap(),
-                b_fog_far: gl.get_uniform_location(box_prog, "uFogFar").unwrap(),
-                b_under: gl.get_uniform_location(box_prog, "uUnder").unwrap(),
-                box_vao,
-                box_inst_vbo,
-                sprite_prog,
-                sp_vp: gl.get_uniform_location(sprite_prog, "uViewProj").unwrap(),
-                sp_right: gl.get_uniform_location(sprite_prog, "uCamRight").unwrap(),
-                sp_up: gl.get_uniform_location(sprite_prog, "uCamUp").unwrap(),
-                sprite_vao,
-                sprite_inst_vbo,
-                empty_vao,
-                bright_prog,
-                br_thresh: gl.get_uniform_location(bright_prog, "uThresh").unwrap(),
-                blur_prog,
-                bl_dir: gl.get_uniform_location(blur_prog, "uDir").unwrap(),
-                comp_prog,
-                cp_bloom_str: gl.get_uniform_location(comp_prog, "uBloomStr").unwrap(),
-                cp_vig: gl.get_uniform_location(comp_prog, "uVig").unwrap(),
-                cp_warm: gl.get_uniform_location(comp_prog, "uWarm").unwrap(),
-                cp_hurt: gl.get_uniform_location(comp_prog, "uHurt").unwrap(),
-                shadow_fbo,
-                shadow_tex,
-                hdr_fbo,
-                hdr_tex,
-                hdr_rbo,
-                bloom_fbo: [bf0, bf1],
-                bloom_tex: [bt0, bt1],
-                fbo_w,
-                fbo_h,
-                sections: HashMap::with_capacity(1024),
-                spiral: Vec::new(),
-                cloud_cells,
-                time: 0.0,
-                rd: 96.0,
-                bloom_enabled: true,
-                shadows_enabled: false,
-                dyn_scale: 1.0,
-                ft_ema: 16.0,
-                ft_n: 0,
-                shadow_frame: 0,
-                last_shadow_pos: None,
-                shadow_m: Mat4::IDENTITY,
-                shadow_strength: 0.0,
-                zen: Vec3::new(0.22, 0.48, 0.92),
-                hor: Vec3::new(0.72, 0.84, 0.96),
-                sky_col: Vec3::ONE,
-                amb_col: Vec3::new(0.1, 0.1, 0.12),
-                sun_dir: Vec3::Y,
-                sun_col: Vec3::ONE,
-                night: 0.0,
-                warm: 0.0,
-                sun_info: SunInfo::default(),
-                last_draw_calls: 0,
-                last_drawn_sections: 0,
-                box_opaque: Vec::with_capacity(2048),
-                box_trans: Vec::with_capacity(512),
-                sprites: Vec::with_capacity(128),
-            };
-            r.rebuild_spiral(96.0);
-            r
+        let vert_arena = GpuArena::new(&ctx, VERT_ARENA_SIZE, vk::BufferUsageFlags::VERTEX_BUFFER);
+        let idx16_arena = GpuArena::new(&ctx, IDX16_ARENA_SIZE, vk::BufferUsageFlags::INDEX_BUFFER);
+        let idx32_arena = GpuArena::new(&ctx, IDX32_ARENA_SIZE, vk::BufferUsageFlags::INDEX_BUFFER);
+
+        let mut r = Self {
+            ctx,
+            swapchain,
+            present_fbs,
+            render_finished,
+            swapchain_dirty: false,
+            shadow_rp,
+            hdr_rp,
+            bloom_rp,
+            present_rp,
+            atlas_tex,
+            atlas_sampler,
+            icon_tex,
+            map_tex,
+            font_tex,
+            nearest_sampler,
+            linear_sampler,
+            shadow_img,
+            shadow_fb,
+            sky_vbo,
+            box_vbo,
+            sprite_vbo,
+            offscreen,
+            desc_pool,
+            terrain_dsl,
+            depth_dsl,
+            box_dsl,
+            single_tex_dsl,
+            comp_dsl,
+            terrain_sets,
+            box_sets,
+            depth_set,
+            sprite_set,
+            bright_set,
+            blur_sets,
+            comp_set,
+            ui_sets,
+            depth_pipe,
+            sky_pipe,
+            terrain_op_pipe,
+            terrain_cut_pipe,
+            terrain_wat_pipe,
+            lod_pipe,
+            box_op_pipe,
+            box_tr_pipe,
+            sprite_pipe,
+            bright_pipe,
+            blur_pipe,
+            comp_pipe,
+            ui_pipe,
+            frames,
+            frame_idx: 0,
+            frame_waited: false,
+            epoch: 0,
+            retire: Vec::new(),
+            vert_arena,
+            idx16_arena,
+            idx32_arena,
+            retire_allocs: Vec::new(),
+            pending_copies: Vec::with_capacity(1024),
+            lod_vbo: None,
+            lod_ibo: None,
+            lod_idx_count: 0,
+            lod_cells: 0,
+            lod_enabled: true,
+            sections: HashMap::with_capacity(1024),
+            spiral: Vec::new(),
+            cloud_cells,
+            time: 0.0,
+            rd: 96.0,
+            bloom_enabled: true,
+            shadows_enabled: false,
+            near_fade: false,
+            dyn_scale: 1.0,
+            ft_ema: 16.0,
+            ft_n: 0,
+            shadow_frame: 0,
+            last_shadow_pos: None,
+            shadow_m: Mat4::IDENTITY,
+            shadow_strength: 0.0,
+            zen: Vec3::new(0.22, 0.48, 0.92),
+            hor: Vec3::new(0.72, 0.84, 0.96),
+            sky_col: Vec3::ONE,
+            amb_col: Vec3::new(0.1, 0.1, 0.12),
+            sun_dir: Vec3::Y,
+            sun_col: Vec3::ONE,
+            night: 0.0,
+            warm: 0.0,
+            sun_info: SunInfo::default(),
+            last_draw_calls: 0,
+            last_drawn_sections: 0,
+            box_opaque: Vec::with_capacity(2048),
+            box_trans: Vec::with_capacity(512),
+            sprites: Vec::with_capacity(128),
+            target_fbo_w: w,
+            target_fbo_h: h,
+        };
+        r.rebuild_spiral(96.0);
+        r
+    }
+
+    pub fn recreate_swapchain(&mut self, win_w: i32, win_h: i32) {
+        if win_w <= 0 || win_h <= 0 {
+            return;
+        }
+        unsafe {
+            let _ = self.ctx.device.device_wait_idle();
+            for &fb in &self.present_fbs {
+                self.ctx.device.destroy_framebuffer(fb, None);
+            }
+            for &s in &self.render_finished {
+                self.ctx.device.destroy_semaphore(s, None);
+            }
+            let old = self.swapchain.handle;
+            for &v in &self.swapchain.views {
+                self.ctx.device.destroy_image_view(v, None);
+            }
+            self.swapchain = self.ctx.create_swapchain(win_w as u32, win_h as u32, old);
+            self.ctx.swapchain_loader.destroy_swapchain(old, None);
+            self.present_fbs = create_present_framebuffers(&self.ctx.device, self.present_rp, &self.swapchain);
+            self.render_finished = create_semaphores(&self.ctx.device, self.swapchain.images.len());
+            self.swapchain_dirty = false;
+        }
+    }
+
+    pub fn resize_fbo(&mut self, target_w: i32, target_h: i32) {
+        self.target_fbo_w = target_w.max(1) as u32;
+        self.target_fbo_h = target_h.max(1) as u32;
+    }
+
+    fn apply_fbo_resize_if_needed(&mut self) {
+        if self.target_fbo_w == self.offscreen.w && self.target_fbo_h == self.offscreen.h {
+            return;
+        }
+        unsafe {
+            let _ = self.ctx.device.device_wait_idle();
+            self.offscreen.destroy(&self.ctx.device);
+            self.offscreen = create_offscreen(&self.ctx, self.hdr_rp, self.bloom_rp, self.target_fbo_w, self.target_fbo_h);
+            update_offscreen_descs(
+                &self.ctx.device,
+                &self.offscreen,
+                self.linear_sampler,
+                self.bright_set,
+                self.blur_sets,
+                self.comp_set,
+            );
         }
     }
 
@@ -473,33 +864,6 @@ impl GlRenderer {
             }
         }
         self.spiral.sort_by_key(|a| a.2);
-    }
-
-    pub fn resize_fbo(&mut self, gl: &glow::Context, target_w: i32, target_h: i32) {
-        let w = target_w.max(1);
-        let h = target_h.max(1);
-        if w == self.fbo_w && h == self.fbo_h {
-            return;
-        }
-        unsafe {
-            gl.delete_framebuffer(self.hdr_fbo);
-            gl.delete_texture(self.hdr_tex);
-            gl.delete_renderbuffer(self.hdr_rbo);
-            for i in 0..2 {
-                gl.delete_framebuffer(self.bloom_fbo[i]);
-                gl.delete_texture(self.bloom_tex[i]);
-            }
-            let (hf, ht, hr) = make_hdr_fbo(gl, w, h);
-            let (bf0, bt0) = make_color_fbo(gl, (w / 2).max(1), (h / 2).max(1));
-            let (bf1, bt1) = make_color_fbo(gl, (w / 2).max(1), (h / 2).max(1));
-            self.hdr_fbo = hf;
-            self.hdr_tex = ht;
-            self.hdr_rbo = hr;
-            self.bloom_fbo = [bf0, bf1];
-            self.bloom_tex = [bt0, bt1];
-            self.fbo_w = w;
-            self.fbo_h = h;
-        }
     }
 
     pub fn auto_scale(&mut self, dt_ms: f32, enabled: bool) {
@@ -529,44 +893,181 @@ impl GlRenderer {
         }
     }
 
-    pub fn upload_map(&self, gl: &glow::Context, rgba: &[u8]) {
+    pub fn upload_lod(&mut self, mesh: &LodMesh) {
+        if let Some(old) = self.lod_vbo.take() {
+            self.retire.push((self.epoch, old));
+        }
+        if let Some(old) = self.lod_ibo.take() {
+            self.retire.push((self.epoch, old));
+        }
+        if mesh.indices.is_empty() {
+            self.lod_idx_count = 0;
+            self.lod_cells = 0;
+            return;
+        }
+        let vbo = self.ctx.upload_device_buffer(as_bytes(&mesh.verts), vk::BufferUsageFlags::VERTEX_BUFFER);
+        let ibo = self.ctx.upload_device_buffer(as_bytes(&mesh.indices), vk::BufferUsageFlags::INDEX_BUFFER);
+        self.lod_vbo = Some(vbo);
+        self.lod_ibo = Some(ibo);
+        self.lod_idx_count = mesh.indices.len() as u32;
+        self.lod_cells = mesh.cell_count;
+    }
+
+    pub fn upload_map(&self, rgba: &[u8]) {
         unsafe {
-            gl.bind_texture(glow::TEXTURE_2D, Some(self.map_tex));
-            gl.tex_sub_image_2d(
-                glow::TEXTURE_2D,
-                0,
-                0,
-                0,
-                WX as i32,
-                WZ as i32,
-                glow::RGBA,
-                glow::UNSIGNED_BYTE,
-                glow::PixelUnpackData::Slice(rgba),
+            let _ = self.ctx.device.device_wait_idle();
+        }
+        self.ctx.write_image_2d(&self.map_tex, vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL, rgba);
+    }
+
+    fn ensure_frame_ready(&mut self) {
+        if self.frame_waited {
+            return;
+        }
+        let fi = self.frame_idx;
+        let fence = self.frames[fi].fence;
+        unsafe {
+            self.ctx.device.wait_for_fences(&[fence], true, u64::MAX).unwrap();
+        }
+        let safe_epoch = self.epoch.saturating_sub(MAX_FRAMES as u64 - 1);
+        let ctx_ref = &self.ctx;
+        self.retire.retain(|(e, buf)| {
+            if *e < safe_epoch {
+                unsafe { buf.destroy(&ctx_ref.device); }
+                false
+            } else {
+                true
+            }
+        });
+        let va = &mut self.vert_arena;
+        let i16a = &mut self.idx16_arena;
+        let i32a = &mut self.idx32_arena;
+        self.retire_allocs.retain(|(e, kind, alloc)| {
+            if *e < safe_epoch {
+                match kind {
+                    ArenaKind::Vert => va.free(*alloc),
+                    ArenaKind::Idx16 => i16a.free(*alloc),
+                    ArenaKind::Idx32 => i32a.free(*alloc),
+                }
+                false
+            } else {
+                true
+            }
+        });
+        self.frame_waited = true;
+    }
+
+    pub fn clear_sections(&mut self) {
+        for (_, s) in self.sections.drain() {
+            s.retire_into(&mut self.retire_allocs, self.epoch);
+        }
+        self.pending_copies.clear();
+        self.frames[self.frame_idx].staging_cursor = 0;
+    }
+
+    fn stage_mesh(&mut self, data: &MeshData) -> Option<GpuMesh> {
+        let v_bytes = data.verts.len() as u64 * std::mem::size_of::<ChunkVert>() as u64;
+        let use_u16 = data.verts.len() <= 65535;
+        let idx_kind = if use_u16 { ArenaKind::Idx16 } else { ArenaKind::Idx32 };
+        let i_bytes = data.indices.len() as u64 * if use_u16 { 2 } else { 4 };
+        let v_stg_off = (self.frames[self.frame_idx].staging_cursor + 15) & !15;
+        let i_stg_off = (v_stg_off + v_bytes + 15) & !15;
+        let end_stg = i_stg_off + i_bytes;
+        if end_stg > STAGING_SIZE {
+            return None;
+        }
+        let vert = self.vert_arena.alloc(v_bytes, std::mem::size_of::<ChunkVert>() as u64)?;
+        let idx = match idx_kind {
+            ArenaKind::Idx16 => self.idx16_arena.alloc(i_bytes, 4),
+            ArenaKind::Idx32 => self.idx32_arena.alloc(i_bytes, 4),
+            ArenaKind::Vert => None,
+        };
+        let Some(idx) = idx else {
+            self.vert_arena.free(vert);
+            return None;
+        };
+
+        let ptr = self.frames[self.frame_idx].staging_ptr;
+        unsafe {
+            std::ptr::copy_nonoverlapping(
+                data.verts.as_ptr() as *const u8,
+                ptr.add(v_stg_off as usize),
+                v_bytes as usize,
             );
-        }
-    }
-
-    pub fn clear_sections(&mut self, gl: &glow::Context) {
-        unsafe {
-            for (_, s) in self.sections.drain() {
-                s.dispose(gl);
+            if use_u16 {
+                let dst = ptr.add(i_stg_off as usize) as *mut u16;
+                for (k, &v) in data.indices.iter().enumerate() {
+                    *dst.add(k) = v as u16;
+                }
+            } else {
+                std::ptr::copy_nonoverlapping(
+                    data.indices.as_ptr() as *const u8,
+                    ptr.add(i_stg_off as usize),
+                    i_bytes as usize,
+                );
             }
         }
+        self.frames[self.frame_idx].staging_cursor = end_stg;
+        self.pending_copies.push(PendingCopy { kind: ArenaKind::Vert, src_offset: v_stg_off, dst_offset: vert.offset, size: v_bytes });
+        self.pending_copies.push(PendingCopy { kind: idx_kind, src_offset: i_stg_off, dst_offset: idx.offset, size: i_bytes });
+
+        Some(GpuMesh {
+            vert,
+            idx,
+            idx_kind,
+            first_vert: (vert.offset / std::mem::size_of::<ChunkVert>() as u64) as i32,
+            first_idx: (idx.offset / if use_u16 { 2 } else { 4 }) as u32,
+            idx_count: data.indices.len() as u32,
+        })
     }
 
-    pub fn upload_section(&mut self, gl: &glow::Context, key: usize, mesh: SectionMesh) {
-        unsafe {
-            if let Some(old) = self.sections.remove(&key) {
-                old.dispose(gl);
-            }
-            let op = mesh.op.as_ref().map(|d| GpuMesh::upload(gl, d));
-            let cut = mesh.cut.as_ref().map(|d| GpuMesh::upload(gl, d));
-            let wat = mesh.wat.as_ref().map(|d| GpuMesh::upload(gl, d));
-            self.sections.insert(key, GpuSection { cx: mesh.cx, cy: mesh.cy, cz: mesh.cz, op, cut, wat });
+    pub fn upload_section(&mut self, key: usize, mesh: &SectionMesh) -> bool {
+        self.ensure_frame_ready();
+        // Vorab prüfen, ob alle Teil-Meshes im Staging-Ring dieses Frames Platz finden
+        let est = [&mesh.op, &mesh.cut, &mesh.wat]
+            .into_iter()
+            .flatten()
+            .fold(0u64, |acc, d| {
+                let vb = d.verts.len() as u64 * std::mem::size_of::<ChunkVert>() as u64;
+                let ib = d.indices.len() as u64 * if d.verts.len() <= 65535 { 2 } else { 4 };
+                acc + vb + ib + 32
+            });
+        if self.frames[self.frame_idx].staging_cursor + est > STAGING_SIZE {
+            return false;
         }
+        let op = match &mesh.op {
+            Some(d) => match self.stage_mesh(d) { Some(m) => Some(m), None => return false },
+            None => None,
+        };
+        let cut = match &mesh.cut {
+            Some(d) => match self.stage_mesh(d) {
+                Some(m) => Some(m),
+                None => {
+                    if let Some(m) = op { m.retire_into(&mut self.retire_allocs, self.epoch); }
+                    return false;
+                }
+            },
+            None => None,
+        };
+        let wat = match &mesh.wat {
+            Some(d) => match self.stage_mesh(d) {
+                Some(m) => Some(m),
+                None => {
+                    if let Some(m) = op { m.retire_into(&mut self.retire_allocs, self.epoch); }
+                    if let Some(m) = cut { m.retire_into(&mut self.retire_allocs, self.epoch); }
+                    return false;
+                }
+            },
+            None => None,
+        };
+        if let Some(old) = self.sections.remove(&key) {
+            old.retire_into(&mut self.retire_allocs, self.epoch);
+        }
+        self.sections.insert(key, GpuSection { cx: mesh.cx, cy: mesh.cy, cz: mesh.cz, op, cut, wat });
+        true
     }
 
-    pub fn gc_far_sections(&mut self, gl: &glow::Context, px: f32, pz: f32) {
+    pub fn gc_far_sections(&mut self, px: f32, pz: f32) {
         let pcx = (px / CS as f32).floor() as i32;
         let pcz = (pz / CS as f32).floor() as i32;
         let rc = (self.rd / CS as f32).ceil() as i32 + 2;
@@ -576,11 +1077,9 @@ impl GlRenderer {
             .filter(|(_, s)| (s.cx as i32 - pcx).abs() > rc || (s.cz as i32 - pcz).abs() > rc)
             .map(|(k, _)| *k)
             .collect();
-        unsafe {
-            for k in remove {
-                if let Some(s) = self.sections.remove(&k) {
-                    s.dispose(gl);
-                }
+        for k in remove {
+            if let Some(s) = self.sections.remove(&k) {
+                s.retire_into(&mut self.retire_allocs, self.epoch);
             }
         }
     }
@@ -595,10 +1094,12 @@ impl GlRenderer {
             let cx = pcx + dx;
             let cz = pcz + dz;
             if cx < 0 || cz < 0 || cx >= NCX as i32 || cz >= NCZ as i32 { continue; }
-            total += 1;
-            let k = crate::world::sec_key(cx as usize, 2, cz as usize);
-            if self.sections.contains_key(&k) {
-                loaded += 1;
+            for cy in [2usize, 3usize] {
+                total += 1;
+                let k = crate::world::sec_key(cx as usize, cy, cz as usize);
+                if self.sections.contains_key(&k) {
+                    loaded += 1;
+                }
             }
         }
         if total == 0 { 1.0 } else { loaded as f32 / total as f32 }
@@ -644,340 +1145,20 @@ impl GlRenderer {
         }
     }
 
-    pub fn render(
-        &mut self,
-        gl: &glow::Context,
-        dt: f32,
-        win_w: i32,
-        win_h: i32,
-        cam_pos: Vec3,
-        view: Mat4,
-        proj: Mat4,
-        underwater: bool,
-        lightning_flash: f32,
-        hurt_flash: f32,
-    ) {
-        self.time += dt;
-        self.last_draw_calls = 0;
-        self.last_drawn_sections = 0;
-
-        let vp = proj * view;
-        let vp_no_trans = proj * Mat4::from_mat3(glam::Mat3::from_mat4(view));
-        let frustum = Frustum::from_vp(vp);
-        let fog_col = self.hor.lerp(self.zen, 0.18);
-        let fog_far = self.rd * 0.92;
-        let fl = 0.95 + (self.time * 9.1).sin() * 0.02 + (self.time * 23.7).sin() * 0.015 + (self.time * 4.3).sin() * 0.015;
-        let torch = Vec3::new(1.3 * fl, 0.82 * fl, 0.45 * fl);
-
-        // Schattenkarte rendern (alle 4 Bilder oder bei >3 Block Bewegung)
-        let shadow_on = if self.shadows_enabled && self.sun_dir.y > 0.06 { self.shadow_strength } else { 0.0 };
-        self.sun_info = SunInfo { x: self.sun_dir.x, y: self.sun_dir.y, z: self.sun_dir.z, on: shadow_on };
-        unsafe {
-            if shadow_on > 0.01 {
-                let moved = self.last_shadow_pos.map_or(true, |p| p.distance_squared(cam_pos) > 9.0);
-                let do_sh = (self.shadow_frame % 4 == 0) || moved;
-                self.shadow_frame = self.shadow_frame.wrapping_add(1);
-                if do_sh {
-                    let sy = self.sun_dir.y.max(0.2);
-                    let lift = ((WY as f32 + 2.0 - cam_pos.y) / sy + 4.0).min(160.0);
-                    let far = lift + 36.0 / sy;
-                    let l_proj = Mat4::orthographic_rh_gl(-44.0, 44.0, -44.0, 44.0, 0.5, far);
-                    let mut l_pos = cam_pos + self.sun_dir * lift;
-                    let l_view0 = Mat4::look_at_rh(l_pos, cam_pos, Vec3::Y);
-                    let ts = 88.0 / SHADOW_SZ as f32;
-                    let p_l = l_view0.project_point3(cam_pos);
-                    let dx = p_l.x - (p_l.x / ts).round() * ts;
-                    let dy = p_l.y - (p_l.y / ts).round() * ts;
-                    let inv_q = l_view0.inverse();
-                    let right = inv_q.x_axis.truncate();
-                    let up = inv_q.y_axis.truncate();
-                    l_pos += right * dx + up * dy;
-                    let l_view = Mat4::look_at_rh(l_pos, cam_pos + right * dx + up * dy, Vec3::Y);
-                    let l_vp = l_proj * l_view;
-                    let bias = Mat4::from_cols_array(&[
-                        0.5, 0.0, 0.0, 0.0,
-                        0.0, 0.5, 0.0, 0.0,
-                        0.0, 0.0, 0.5, 0.0,
-                        0.5, 0.5, 0.5, 1.0,
-                    ]);
-                    self.shadow_m = bias * l_vp;
-                    self.last_shadow_pos = Some(cam_pos);
-
-                    gl.bind_framebuffer(glow::FRAMEBUFFER, Some(self.shadow_fbo));
-                    gl.viewport(0, 0, SHADOW_SZ, SHADOW_SZ);
-                    gl.clear(glow::DEPTH_BUFFER_BIT);
-                    gl.enable(glow::DEPTH_TEST);
-                    gl.depth_mask(true);
-                    gl.disable(glow::CULL_FACE);
-                    gl.disable(glow::BLEND);
-                    gl.use_program(Some(self.depth_prog));
-                    gl.uniform_matrix_4_f32_slice(Some(&self.d_vp), false, l_vp.as_ref());
-                    gl.active_texture(glow::TEXTURE0);
-                    gl.bind_texture(glow::TEXTURE_2D_ARRAY, Some(self.atlas_tex));
-
-                    let sh_frustum = Frustum::from_vp(l_vp);
-                    for s in self.sections.values() {
-                        let ox = (s.cx * CS) as f32;
-                        let oy = (s.cy * CS) as f32;
-                        let oz = (s.cz * CS) as f32;
-                        if !sh_frustum.intersects_aabb(Vec3::new(ox, oy, oz), Vec3::new(ox + CS as f32, oy + CS as f32, oz + CS as f32)) {
-                            continue;
-                        }
-                        if s.op.is_none() && s.cut.is_none() { continue; }
-                        gl.uniform_3_f32(Some(&self.d_origin), ox, oy, oz);
-                        if let Some(m) = &s.op {
-                            gl.bind_vertex_array(Some(m.vao));
-                            gl.draw_elements(glow::TRIANGLES, m.idx_count, m.idx_type, 0);
-                            self.last_draw_calls += 1;
-                        }
-                        if let Some(m) = &s.cut {
-                            gl.bind_vertex_array(Some(m.vao));
-                            gl.draw_elements(glow::TRIANGLES, m.idx_count, m.idx_type, 0);
-                            self.last_draw_calls += 1;
-                        }
-                    }
-                }
-            }
-
-            // Hauptszene in HDR-FBO
-            gl.bind_framebuffer(glow::FRAMEBUFFER, Some(self.hdr_fbo));
-            gl.viewport(0, 0, self.fbo_w, self.fbo_h);
-            gl.clear_color(fog_col.x, fog_col.y, fog_col.z, 1.0);
-            gl.clear(glow::COLOR_BUFFER_BIT | glow::DEPTH_BUFFER_BIT);
-
-            // 1. Himmel
-            gl.disable(glow::DEPTH_TEST);
-            gl.depth_mask(false);
-            gl.disable(glow::CULL_FACE);
-            gl.disable(glow::BLEND);
-            gl.use_program(Some(self.sky_prog));
-            gl.uniform_matrix_4_f32_slice(Some(&self.s_vp), false, vp_no_trans.as_ref());
-            gl.uniform_3_f32(Some(&self.s_zen), self.zen.x, self.zen.y, self.zen.z);
-            gl.uniform_3_f32(Some(&self.s_hor), self.hor.x, self.hor.y, self.hor.z);
-            gl.uniform_3_f32(Some(&self.s_sun_dir), self.sun_dir.x, self.sun_dir.y, self.sun_dir.z);
-            gl.uniform_3_f32(Some(&self.s_sun_col), self.sun_col.x, self.sun_col.y, self.sun_col.z);
-            gl.uniform_1_f32(Some(&self.s_night), self.night);
-            gl.uniform_1_f32(Some(&self.s_time), self.time);
-            gl.bind_vertex_array(Some(self.sky_vao));
-            gl.draw_arrays(glow::TRIANGLES, 0, self.sky_count);
-            self.last_draw_calls += 1;
-
-            // 2. Terrain (Opak -> Cutout -> Wasser)
-            gl.enable(glow::DEPTH_TEST);
-            gl.depth_func(glow::LEQUAL);
-            gl.depth_mask(true);
-            gl.use_program(Some(self.terrain_prog));
-            gl.uniform_matrix_4_f32_slice(Some(&self.t_vp), false, vp.as_ref());
-            gl.uniform_1_f32(Some(&self.t_time), self.time);
-            gl.uniform_3_f32(Some(&self.t_cam), cam_pos.x, cam_pos.y, cam_pos.z);
-            gl.uniform_3_f32(Some(&self.t_sky_col), self.sky_col.x, self.sky_col.y, self.sky_col.z);
-            gl.uniform_3_f32(Some(&self.t_amb), self.amb_col.x, self.amb_col.y, self.amb_col.z);
-            gl.uniform_3_f32(Some(&self.t_torch), torch.x, torch.y, torch.z);
-            gl.uniform_3_f32(Some(&self.t_fog_col), fog_col.x, fog_col.y, fog_col.z);
-            gl.uniform_1_f32(Some(&self.t_fog_far), fog_far);
-            gl.uniform_1_f32(Some(&self.t_under), if underwater { 1.0 } else { 0.0 });
-            gl.uniform_1_f32(Some(&self.t_flash), lightning_flash);
-            gl.uniform_1_f32(Some(&self.t_shadow_on), shadow_on);
-            gl.uniform_matrix_4_f32_slice(Some(&self.t_shadow_m), false, self.shadow_m.as_ref());
-            gl.uniform_3_f32(Some(&self.t_sun_dir_w), self.sun_dir.x, self.sun_dir.y, self.sun_dir.z);
-            gl.active_texture(glow::TEXTURE0);
-            gl.bind_texture(glow::TEXTURE_2D_ARRAY, Some(self.atlas_tex));
-            gl.active_texture(glow::TEXTURE1);
-            gl.bind_texture(glow::TEXTURE_2D, Some(self.shadow_tex));
-
-            // Sichtbare Chunks vorfiltern
-            let mut visible: Vec<&GpuSection> = Vec::with_capacity(self.sections.len());
-            for s in self.sections.values() {
-                let ox = (s.cx * CS) as f32;
-                let oy = (s.cy * CS) as f32;
-                let oz = (s.cz * CS) as f32;
-                if frustum.intersects_aabb(Vec3::new(ox, oy, oz), Vec3::new(ox + CS as f32, oy + CS as f32, oz + CS as f32)) {
-                    visible.push(s);
-                }
-            }
-            self.last_drawn_sections = visible.len();
-
-            // 2a. Opake Chunks (mit Backface-Culling)
-            gl.uniform_1_i32(Some(&self.t_is_water), 0);
-            gl.enable(glow::CULL_FACE);
-            gl.cull_face(glow::BACK);
-            for s in &visible {
-                if let Some(m) = &s.op {
-                    gl.uniform_3_f32(Some(&self.t_origin), (s.cx * CS) as f32, (s.cy * CS) as f32, (s.cz * CS) as f32);
-                    gl.bind_vertex_array(Some(m.vao));
-                    gl.draw_elements(glow::TRIANGLES, m.idx_count, m.idx_type, 0);
-                    self.last_draw_calls += 1;
-                }
-            }
-            // 2b. Laub & Pflanzen (Double-Sided)
-            gl.disable(glow::CULL_FACE);
-            for s in &visible {
-                if let Some(m) = &s.cut {
-                    gl.uniform_3_f32(Some(&self.t_origin), (s.cx * CS) as f32, (s.cy * CS) as f32, (s.cz * CS) as f32);
-                    gl.bind_vertex_array(Some(m.vao));
-                    gl.draw_elements(glow::TRIANGLES, m.idx_count, m.idx_type, 0);
-                    self.last_draw_calls += 1;
-                }
-            }
-
-            // 3. Instanced Boxes (opak: Figuren, Bosse, Wolken, Partikel)
-            if !self.box_opaque.is_empty() {
-                gl.use_program(Some(self.box_prog));
-                gl.uniform_matrix_4_f32_slice(Some(&self.b_vp), false, vp.as_ref());
-                gl.uniform_3_f32(Some(&self.b_cam), cam_pos.x, cam_pos.y, cam_pos.z);
-                gl.uniform_3_f32(Some(&self.b_sun), self.sun_dir.x, self.sun_dir.y, self.sun_dir.z);
-                gl.uniform_3_f32(Some(&self.b_sky), self.sky_col.x, self.sky_col.y, self.sky_col.z);
-                gl.uniform_3_f32(Some(&self.b_amb), self.amb_col.x, self.amb_col.y, self.amb_col.z);
-                gl.uniform_3_f32(Some(&self.b_fog), fog_col.x, fog_col.y, fog_col.z);
-                gl.uniform_1_f32(Some(&self.b_fog_far), fog_far);
-                gl.uniform_1_f32(Some(&self.b_under), if underwater { 1.0 } else { 0.0 });
-                gl.enable(glow::CULL_FACE);
-                self.last_draw_calls += draw_boxes_raw(gl, self.box_vao, self.box_inst_vbo, &self.box_opaque);
-            }
-
-            // 4. Billboard Item-Drops
-            if !self.sprites.is_empty() {
-                let inv_v = view.inverse();
-                let right = inv_v.x_axis.truncate().normalize();
-                let up = inv_v.y_axis.truncate().normalize();
-                gl.disable(glow::CULL_FACE);
-                gl.enable(glow::BLEND);
-                gl.blend_func(glow::SRC_ALPHA, glow::ONE_MINUS_SRC_ALPHA);
-                gl.use_program(Some(self.sprite_prog));
-                gl.uniform_matrix_4_f32_slice(Some(&self.sp_vp), false, vp.as_ref());
-                gl.uniform_3_f32(Some(&self.sp_right), right.x, right.y, right.z);
-                gl.uniform_3_f32(Some(&self.sp_up), up.x, up.y, up.z);
-                gl.active_texture(glow::TEXTURE0);
-                gl.bind_texture(glow::TEXTURE_2D, Some(self.icon_tex));
-                gl.bind_vertex_array(Some(self.sprite_vao));
-                gl.bind_buffer(glow::ARRAY_BUFFER, Some(self.sprite_inst_vbo));
-                let bytes = std::slice::from_raw_parts(
-                    self.sprites.as_ptr() as *const u8,
-                    self.sprites.len() * std::mem::size_of::<SpriteInstance>(),
-                );
-                gl.buffer_data_u8_slice(glow::ARRAY_BUFFER, bytes, glow::STREAM_DRAW);
-                gl.draw_arrays_instanced(glow::TRIANGLES, 0, 6, self.sprites.len() as i32);
-                self.last_draw_calls += 1;
-            }
-
-            // 5. Wasser (transparent, depthWrite off)
-            gl.enable(glow::BLEND);
-            gl.blend_func(glow::SRC_ALPHA, glow::ONE_MINUS_SRC_ALPHA);
-            gl.depth_mask(false);
-            gl.disable(glow::CULL_FACE);
-            gl.use_program(Some(self.terrain_prog));
-            gl.uniform_1_i32(Some(&self.t_is_water), 1);
-            gl.active_texture(glow::TEXTURE0);
-            gl.bind_texture(glow::TEXTURE_2D_ARRAY, Some(self.atlas_tex));
-            for s in &visible {
-                if let Some(m) = &s.wat {
-                    gl.uniform_3_f32(Some(&self.t_origin), (s.cx * CS) as f32, (s.cy * CS) as f32, (s.cz * CS) as f32);
-                    gl.bind_vertex_array(Some(m.vao));
-                    gl.draw_elements(glow::TRIANGLES, m.idx_count, m.idx_type, 0);
-                    self.last_draw_calls += 1;
-                }
-            }
-
-            // 6. Transparente Boxes (Regen, Wespenflügel, Auswahlrahmen, Abbau-Crack, Fading Specht)
-            if !self.box_trans.is_empty() {
-                gl.use_program(Some(self.box_prog));
-                gl.uniform_matrix_4_f32_slice(Some(&self.b_vp), false, vp.as_ref());
-                gl.uniform_3_f32(Some(&self.b_cam), cam_pos.x, cam_pos.y, cam_pos.z);
-                gl.uniform_3_f32(Some(&self.b_sun), self.sun_dir.x, self.sun_dir.y, self.sun_dir.z);
-                gl.uniform_3_f32(Some(&self.b_sky), self.sky_col.x, self.sky_col.y, self.sky_col.z);
-                gl.uniform_3_f32(Some(&self.b_amb), self.amb_col.x, self.amb_col.y, self.amb_col.z);
-                gl.uniform_3_f32(Some(&self.b_fog), fog_col.x, fog_col.y, fog_col.z);
-                gl.uniform_1_f32(Some(&self.b_fog_far), fog_far);
-                gl.uniform_1_f32(Some(&self.b_under), if underwater { 1.0 } else { 0.0 });
-                self.last_draw_calls += draw_boxes_raw(gl, self.box_vao, self.box_inst_vbo, &self.box_trans);
-            }
-            gl.depth_mask(true);
-            gl.disable(glow::BLEND);
-
-            // 7. Bloom (Half-Res Bright + 2× Separable Gaussian Blur)
-            let bw = (self.fbo_w / 2).max(1);
-            let bh = (self.fbo_h / 2).max(1);
-            if self.bloom_enabled {
-                gl.disable(glow::DEPTH_TEST);
-                gl.bind_vertex_array(Some(self.empty_vao));
-                gl.viewport(0, 0, bw, bh);
-
-                gl.bind_framebuffer(glow::FRAMEBUFFER, Some(self.bloom_fbo[0]));
-                gl.use_program(Some(self.bright_prog));
-                gl.uniform_1_f32(Some(&self.br_thresh), 1.02);
-                gl.active_texture(glow::TEXTURE0);
-                gl.bind_texture(glow::TEXTURE_2D, Some(self.hdr_tex));
-                gl.draw_arrays(glow::TRIANGLES, 0, 3);
-
-                gl.use_program(Some(self.blur_prog));
-                gl.bind_framebuffer(glow::FRAMEBUFFER, Some(self.bloom_fbo[1]));
-                gl.uniform_2_f32(Some(&self.bl_dir), 1.0 / bw as f32, 0.0);
-                gl.bind_texture(glow::TEXTURE_2D, Some(self.bloom_tex[0]));
-                gl.draw_arrays(glow::TRIANGLES, 0, 3);
-
-                gl.bind_framebuffer(glow::FRAMEBUFFER, Some(self.bloom_fbo[0]));
-                gl.uniform_2_f32(Some(&self.bl_dir), 0.0, 1.0 / bh as f32);
-                gl.bind_texture(glow::TEXTURE_2D, Some(self.bloom_tex[1]));
-                gl.draw_arrays(glow::TRIANGLES, 0, 3);
-                self.last_draw_calls += 3;
-            }
-
-            // 8. Finale Komposition + ACES Filmic -> Bildschirm
-            gl.bind_framebuffer(glow::FRAMEBUFFER, None);
-            gl.viewport(0, 0, win_w.max(1), win_h.max(1));
-            gl.disable(glow::DEPTH_TEST);
-            gl.use_program(Some(self.comp_prog));
-            gl.uniform_1_f32(Some(&self.cp_bloom_str), if self.bloom_enabled { 0.42 } else { 0.0 });
-            gl.uniform_1_f32(Some(&self.cp_vig), 0.32);
-            gl.uniform_1_f32(Some(&self.cp_warm), self.warm);
-            gl.uniform_1_f32(Some(&self.cp_hurt), hurt_flash);
-            gl.active_texture(glow::TEXTURE0);
-            gl.bind_texture(glow::TEXTURE_2D, Some(self.hdr_tex));
-            gl.active_texture(glow::TEXTURE1);
-            gl.bind_texture(glow::TEXTURE_2D, Some(self.bloom_tex[0]));
-            gl.bind_vertex_array(Some(self.empty_vao));
-            gl.draw_arrays(glow::TRIANGLES, 0, 3);
-            gl.bind_vertex_array(None);
-            self.last_draw_calls += 1;
-        }
-        self.box_opaque.clear();
-        self.box_trans.clear();
-        self.sprites.clear();
-        let _ = sec_coords(0);
-    }
-}
-
-unsafe fn draw_boxes_raw(gl: &glow::Context, vao: glow::VertexArray, vbo: glow::Buffer, data: &[BoxInstance]) -> usize {
-    gl.bind_vertex_array(Some(vao));
-    gl.bind_buffer(glow::ARRAY_BUFFER, Some(vbo));
-    let bytes = std::slice::from_raw_parts(
-        data.as_ptr() as *const u8,
-        data.len() * std::mem::size_of::<BoxInstance>(),
-    );
-    gl.buffer_data_u8_slice(glow::ARRAY_BUFFER, bytes, glow::STREAM_DRAW);
-    gl.draw_arrays_instanced(glow::TRIANGLES, 0, 36, data.len() as i32);
-    1
-}
-
-impl GlRenderer {
-    /// Hilfsfunktion: zeichnet einen 12-Kanten-Auswahlrahmen um einen Block.
     pub fn push_outline(&mut self, x: i32, y: i32, z: i32, rgb: [f32; 3], alpha: f32) {
         let t = 0.025f32;
         let ox = x as f32;
         let oy = y as f32;
         let oz = z as f32;
         let edges: [(Vec3, Vec3); 12] = [
-            // 4 X-Kanten
             (Vec3::new(ox + 0.5, oy, oz), Vec3::new(1.0 + t, t, t)),
             (Vec3::new(ox + 0.5, oy + 1.0, oz), Vec3::new(1.0 + t, t, t)),
             (Vec3::new(ox + 0.5, oy, oz + 1.0), Vec3::new(1.0 + t, t, t)),
             (Vec3::new(ox + 0.5, oy + 1.0, oz + 1.0), Vec3::new(1.0 + t, t, t)),
-            // 4 Y-Kanten
             (Vec3::new(ox, oy + 0.5, oz), Vec3::new(t, 1.0 + t, t)),
             (Vec3::new(ox + 1.0, oy + 0.5, oz), Vec3::new(t, 1.0 + t, t)),
             (Vec3::new(ox, oy + 0.5, oz + 1.0), Vec3::new(t, 1.0 + t, t)),
             (Vec3::new(ox + 1.0, oy + 0.5, oz + 1.0), Vec3::new(t, 1.0 + t, t)),
-            // 4 Z-Kanten
             (Vec3::new(ox, oy, oz + 0.5), Vec3::new(t, t, 1.0 + t)),
             (Vec3::new(ox + 1.0, oy, oz + 0.5), Vec3::new(t, t, 1.0 + t)),
             (Vec3::new(ox, oy + 1.0, oz + 0.5), Vec3::new(t, t, 1.0 + t)),
@@ -988,42 +1169,1078 @@ impl GlRenderer {
             self.box_trans.push(BoxInstance::solid(m, rgb, [0.0; 3], alpha, 1.0));
         }
     }
+
+    pub fn render_frame(&mut self, dt: f32, win_w: i32, win_h: i32, scene: &SceneParams, ui: &VkUi) {
+        if win_w <= 0 || win_h <= 0 {
+            self.box_opaque.clear();
+            self.box_trans.clear();
+            self.sprites.clear();
+            return;
+        }
+        if self.swapchain_dirty || self.swapchain.extent.width == 0 || self.swapchain.extent.height == 0 {
+            self.recreate_swapchain(win_w, win_h);
+        }
+        self.apply_fbo_resize_if_needed();
+
+        self.ensure_frame_ready();
+        let dev = &self.ctx.device;
+        let fi = self.frame_idx;
+        let fence = self.frames[fi].fence;
+        let image_avail = self.frames[fi].image_avail;
+
+        let img_res = unsafe {
+            self.ctx
+                .swapchain_loader
+                .acquire_next_image(self.swapchain.handle, u64::MAX, image_avail, vk::Fence::null())
+        };
+        let img_idx = match img_res {
+            Ok((i, suboptimal)) => {
+                if suboptimal {
+                    self.swapchain_dirty = true;
+                }
+                i as usize
+            }
+            Err(vk::Result::ERROR_OUT_OF_DATE_KHR) => {
+                self.recreate_swapchain(win_w, win_h);
+                self.box_opaque.clear();
+                self.box_trans.clear();
+                self.sprites.clear();
+                return;
+            }
+            Err(e) => panic!("acquire_next_image fehlgeschlagen: {e:?}"),
+        };
+
+        unsafe {
+            dev.reset_fences(&[fence]).unwrap();
+        }
+
+        self.time += dt;
+        self.last_draw_calls = 0;
+        self.last_drawn_sections = 0;
+
+        // Dynamische Buffer ggf. vergrößern & befüllen
+        let total_boxes = self.box_opaque.len() + self.box_trans.len();
+        let box_bytes = (total_boxes * std::mem::size_of::<BoxInstance>()) as vk::DeviceSize;
+        if box_bytes > self.frames[fi].box_buf.size {
+            let new_sz = (box_bytes * 2).max(256 * 1024);
+            let old = std::mem::replace(
+                &mut self.frames[fi].box_buf,
+                self.ctx.create_buffer(new_sz, vk::BufferUsageFlags::VERTEX_BUFFER, vk::MemoryPropertyFlags::HOST_VISIBLE | vk::MemoryPropertyFlags::HOST_COHERENT),
+            );
+            unsafe { dev.unmap_memory(old.mem); }
+            self.retire.push((self.epoch, old));
+            self.frames[fi].box_ptr = unsafe { dev.map_memory(self.frames[fi].box_buf.mem, 0, new_sz, vk::MemoryMapFlags::empty()).unwrap() as *mut u8 };
+        }
+        unsafe {
+            let op_bytes = self.box_opaque.len() * std::mem::size_of::<BoxInstance>();
+            if op_bytes > 0 {
+                std::ptr::copy_nonoverlapping(self.box_opaque.as_ptr() as *const u8, self.frames[fi].box_ptr, op_bytes);
+            }
+            let tr_bytes = self.box_trans.len() * std::mem::size_of::<BoxInstance>();
+            if tr_bytes > 0 {
+                std::ptr::copy_nonoverlapping(self.box_trans.as_ptr() as *const u8, self.frames[fi].box_ptr.add(op_bytes), tr_bytes);
+            }
+        }
+
+        let sp_bytes = self.sprites.len() * std::mem::size_of::<SpriteInstance>();
+        if sp_bytes as vk::DeviceSize > self.frames[fi].sprite_buf.size {
+            let new_sz = (sp_bytes as vk::DeviceSize * 2).max(64 * 1024);
+            let old = std::mem::replace(
+                &mut self.frames[fi].sprite_buf,
+                self.ctx.create_buffer(new_sz, vk::BufferUsageFlags::VERTEX_BUFFER, vk::MemoryPropertyFlags::HOST_VISIBLE | vk::MemoryPropertyFlags::HOST_COHERENT),
+            );
+            unsafe { dev.unmap_memory(old.mem); }
+            self.retire.push((self.epoch, old));
+            self.frames[fi].sprite_ptr = unsafe { dev.map_memory(self.frames[fi].sprite_buf.mem, 0, new_sz, vk::MemoryMapFlags::empty()).unwrap() as *mut u8 };
+        }
+        if sp_bytes > 0 {
+            unsafe {
+                std::ptr::copy_nonoverlapping(self.sprites.as_ptr() as *const u8, self.frames[fi].sprite_ptr, sp_bytes);
+            }
+        }
+
+        let ui_bytes = ui.verts.len() * std::mem::size_of::<UiVert>();
+        if ui_bytes as vk::DeviceSize > self.frames[fi].ui_buf.size {
+            let new_sz = (ui_bytes as vk::DeviceSize * 2).max(512 * 1024);
+            let old = std::mem::replace(
+                &mut self.frames[fi].ui_buf,
+                self.ctx.create_buffer(new_sz, vk::BufferUsageFlags::VERTEX_BUFFER, vk::MemoryPropertyFlags::HOST_VISIBLE | vk::MemoryPropertyFlags::HOST_COHERENT),
+            );
+            unsafe { dev.unmap_memory(old.mem); }
+            self.retire.push((self.epoch, old));
+            self.frames[fi].ui_ptr = unsafe { dev.map_memory(self.frames[fi].ui_buf.mem, 0, new_sz, vk::MemoryMapFlags::empty()).unwrap() as *mut u8 };
+        }
+        if ui_bytes > 0 {
+            unsafe {
+                std::ptr::copy_nonoverlapping(ui.verts.as_ptr() as *const u8, self.frames[fi].ui_ptr, ui_bytes);
+            }
+        }
+
+        let fog_col = self.hor.lerp(self.zen, 0.18);
+        let fog_far = if self.lod_enabled && self.lod_idx_count > 0 {
+            LOD_FOG_FAR
+        } else {
+            self.rd * 0.92
+        };
+        let fl = 0.95 + (self.time * 9.1).sin() * 0.02 + (self.time * 23.7).sin() * 0.015 + (self.time * 4.3).sin() * 0.015;
+        let torch = Vec3::new(1.3 * fl, 0.82 * fl, 0.45 * fl);
+
+        // OpenGL-Projektionsmatrix (Z in [-1, 1]) in Vulkan-Clipspace (Z in [0, 1]) umrechnen
+        let z_remap = Mat4::from_cols_array(&[
+            1.0, 0.0, 0.0, 0.0,
+            0.0, 1.0, 0.0, 0.0,
+            0.0, 0.0, 0.5, 0.0,
+            0.0, 0.0, 0.5, 1.0,
+        ]);
+        let proj_vk = z_remap * scene.proj;
+        let vp = proj_vk * scene.view;
+        let vp_no_trans = proj_vk * Mat4::from_mat3(glam::Mat3::from_mat4(scene.view));
+        let frustum = Frustum::from_vp(vp);
+
+        let shadow_on = if scene.render_3d && self.shadows_enabled && self.sun_dir.y > 0.06 { self.shadow_strength } else { 0.0 };
+        self.sun_info = SunInfo { x: self.sun_dir.x, y: self.sun_dir.y, z: self.sun_dir.z, on: shadow_on };
+        let mut do_sh = false;
+        let mut l_vp = Mat4::IDENTITY;
+        if shadow_on > 0.01 {
+            let moved = self.last_shadow_pos.map_or(true, |p| p.distance_squared(scene.cam_pos) > 9.0);
+            do_sh = (self.shadow_frame % 4 == 0) || moved;
+            self.shadow_frame = self.shadow_frame.wrapping_add(1);
+            if do_sh {
+                let sy = self.sun_dir.y.max(0.2);
+                let lift = ((WY as f32 + 2.0 - scene.cam_pos.y) / sy + 4.0).min(160.0);
+                let far = lift + 36.0 / sy;
+                let l_proj = Mat4::orthographic_rh(-44.0, 44.0, -44.0, 44.0, 0.5, far);
+                let mut l_pos = scene.cam_pos + self.sun_dir * lift;
+                let l_view0 = Mat4::look_at_rh(l_pos, scene.cam_pos, Vec3::Y);
+                let ts = 88.0 / SHADOW_SZ as f32;
+                let p_l = l_view0.project_point3(scene.cam_pos);
+                let dx = p_l.x - (p_l.x / ts).round() * ts;
+                let dy = p_l.y - (p_l.y / ts).round() * ts;
+                let inv_q = l_view0.inverse();
+                let right = inv_q.x_axis.truncate();
+                let up = inv_q.y_axis.truncate();
+                l_pos += right * dx + up * dy;
+                let l_view = Mat4::look_at_rh(l_pos, scene.cam_pos + right * dx + up * dy, Vec3::Y);
+                l_vp = l_proj * l_view;
+                let bias = Mat4::from_cols_array(&[
+                    0.5, 0.0, 0.0, 0.0,
+                    0.0, 0.5, 0.0, 0.0,
+                    0.0, 0.0, 1.0, 0.0,
+                    0.5, 0.5, 0.0, 1.0,
+                ]);
+                self.shadow_m = bias * l_vp;
+                self.last_shadow_pos = Some(scene.cam_pos);
+            }
+        }
+
+        // Frame UBO befüllen
+        let ubo = FrameUbo {
+            view_proj: vp.to_cols_array_2d(),
+            shadow_m: self.shadow_m.to_cols_array_2d(),
+            cam_pos: [scene.cam_pos.x, scene.cam_pos.y, scene.cam_pos.z, 1.0],
+            sky_col: [self.sky_col.x, self.sky_col.y, self.sky_col.z, 1.0],
+            amb: [self.amb_col.x, self.amb_col.y, self.amb_col.z, 1.0],
+            torch: [torch.x, torch.y, torch.z, 1.0],
+            fog_col: [fog_col.x, fog_col.y, fog_col.z, 1.0],
+            sun_dir: [self.sun_dir.x, self.sun_dir.y, self.sun_dir.z, 0.0],
+            params0: [self.time, fog_far, if scene.underwater { 1.0 } else { 0.0 }, scene.lightning_flash],
+            params1: [shadow_on, if self.near_fade { 1.0 } else { 0.0 }, 0.0, 0.0],
+        };
+        unsafe {
+            std::ptr::copy_nonoverlapping(&ubo, self.frames[fi].ubo_ptr as *mut FrameUbo, 1);
+        }
+
+        let cmd = self.frames[fi].cmd;
+        let box_buf = self.frames[fi].box_buf.buf;
+        let sprite_buf = self.frames[fi].sprite_buf.buf;
+        let ui_buf = self.frames[fi].ui_buf.buf;
+        let fw = self.offscreen.w;
+        let fh = self.offscreen.h;
+        let bw = (fw / 2).max(1);
+        let bh = (fh / 2).max(1);
+        let sc_w = self.swapchain.extent.width;
+        let sc_h = self.swapchain.extent.height;
+
+        unsafe {
+            dev.reset_command_buffer(cmd, vk::CommandBufferResetFlags::empty()).unwrap();
+            let begin = vk::CommandBufferBeginInfo::default().flags(vk::CommandBufferUsageFlags::ONE_TIME_SUBMIT);
+            dev.begin_command_buffer(cmd, &begin).unwrap();
+
+            // 0. Alle neuen Chunk-Meshes gebündelt aus dem Staging-Ring in die Mega-Arenas kopieren (Zero-Stall!)
+            if !self.pending_copies.is_empty() {
+                let stg = self.frames[fi].staging.buf;
+                let mut v_copies = Vec::new();
+                let mut i16_copies = Vec::new();
+                let mut i32_copies = Vec::new();
+                for c in self.pending_copies.drain(..) {
+                    let r = vk::BufferCopy { src_offset: c.src_offset, dst_offset: c.dst_offset, size: c.size };
+                    match c.kind {
+                        ArenaKind::Vert => v_copies.push(r),
+                        ArenaKind::Idx16 => i16_copies.push(r),
+                        ArenaKind::Idx32 => i32_copies.push(r),
+                    }
+                }
+                if !v_copies.is_empty() {
+                    dev.cmd_copy_buffer(cmd, stg, self.vert_arena.buf.buf, &v_copies);
+                }
+                if !i16_copies.is_empty() {
+                    dev.cmd_copy_buffer(cmd, stg, self.idx16_arena.buf.buf, &i16_copies);
+                }
+                if !i32_copies.is_empty() {
+                    dev.cmd_copy_buffer(cmd, stg, self.idx32_arena.buf.buf, &i32_copies);
+                }
+                let barriers = [
+                    vk::BufferMemoryBarrier::default()
+                        .src_access_mask(vk::AccessFlags::TRANSFER_WRITE)
+                        .dst_access_mask(vk::AccessFlags::VERTEX_ATTRIBUTE_READ)
+                        .buffer(self.vert_arena.buf.buf)
+                        .size(vk::WHOLE_SIZE),
+                    vk::BufferMemoryBarrier::default()
+                        .src_access_mask(vk::AccessFlags::TRANSFER_WRITE)
+                        .dst_access_mask(vk::AccessFlags::INDEX_READ)
+                        .buffer(self.idx16_arena.buf.buf)
+                        .size(vk::WHOLE_SIZE),
+                    vk::BufferMemoryBarrier::default()
+                        .src_access_mask(vk::AccessFlags::TRANSFER_WRITE)
+                        .dst_access_mask(vk::AccessFlags::INDEX_READ)
+                        .buffer(self.idx32_arena.buf.buf)
+                        .size(vk::WHOLE_SIZE),
+                ];
+                dev.cmd_pipeline_barrier(
+                    cmd,
+                    vk::PipelineStageFlags::TRANSFER,
+                    vk::PipelineStageFlags::VERTEX_INPUT,
+                    vk::DependencyFlags::empty(),
+                    &[],
+                    &barriers,
+                    &[],
+                );
+                self.frames[fi].staging_cursor = 0;
+            }
+
+            // 1. Schattenkarten-Pass
+            if do_sh {
+                let clear_d = vk::ClearValue { depth_stencil: vk::ClearDepthStencilValue { depth: 1.0, stencil: 0 } };
+                let rp_b = vk::RenderPassBeginInfo::default()
+                    .render_pass(self.shadow_rp)
+                    .framebuffer(self.shadow_fb)
+                    .render_area(vk::Rect2D { offset: vk::Offset2D { x: 0, y: 0 }, extent: vk::Extent2D { width: SHADOW_SZ, height: SHADOW_SZ } })
+                    .clear_values(std::slice::from_ref(&clear_d));
+                dev.cmd_begin_render_pass(cmd, &rp_b, vk::SubpassContents::INLINE);
+                set_vp_sc(dev, cmd, 0.0, 0.0, SHADOW_SZ as f32, SHADOW_SZ as f32, SHADOW_SZ, SHADOW_SZ);
+                dev.cmd_bind_pipeline(cmd, vk::PipelineBindPoint::GRAPHICS, self.depth_pipe.pipeline);
+                dev.cmd_bind_descriptor_sets(cmd, vk::PipelineBindPoint::GRAPHICS, self.depth_pipe.layout, 0, &[self.depth_set], &[]);
+                dev.cmd_bind_vertex_buffers(cmd, 0, &[self.vert_arena.buf.buf], &[0]);
+                let mut cur_u32: Option<bool> = None;
+
+                let sh_frustum = Frustum::from_vp(l_vp);
+                for s in self.sections.values() {
+                    if s.op.is_none() && s.cut.is_none() { continue; }
+                    let ox = (s.cx * CS) as f32;
+                    let oy = (s.cy * CS) as f32;
+                    let oz = (s.cz * CS) as f32;
+                    if !sh_frustum.intersects_aabb(Vec3::new(ox, oy, oz), Vec3::new(ox + CS as f32, oy + CS as f32, oz + CS as f32)) {
+                        continue;
+                    }
+                    let pc = DepthPC { light_vp: l_vp.to_cols_array_2d(), origin: [ox, oy, oz, 0.0] };
+                    dev.cmd_push_constants(cmd, self.depth_pipe.layout, vk::ShaderStageFlags::VERTEX, 0, as_bytes(std::slice::from_ref(&pc)));
+                    if let Some(m) = &s.op {
+                        bind_idx_if_needed(dev, cmd, m.idx_kind, &mut cur_u32, self.idx16_arena.buf.buf, self.idx32_arena.buf.buf);
+                        dev.cmd_draw_indexed(cmd, m.idx_count, 1, m.first_idx, m.first_vert, 0);
+                        self.last_draw_calls += 1;
+                    }
+                    if let Some(m) = &s.cut {
+                        bind_idx_if_needed(dev, cmd, m.idx_kind, &mut cur_u32, self.idx16_arena.buf.buf, self.idx32_arena.buf.buf);
+                        dev.cmd_draw_indexed(cmd, m.idx_count, 1, m.first_idx, m.first_vert, 0);
+                        self.last_draw_calls += 1;
+                    }
+                }
+                dev.cmd_end_render_pass(cmd);
+            }
+
+            // 2. HDR Hauptszene (negativer Viewport für OpenGL-Y-Orientierung & CCW Winding!)
+            let hdr_clears = [
+                vk::ClearValue { color: vk::ClearColorValue { float32: [fog_col.x, fog_col.y, fog_col.z, 1.0] } },
+                vk::ClearValue { depth_stencil: vk::ClearDepthStencilValue { depth: 1.0, stencil: 0 } },
+            ];
+            let rp_b = vk::RenderPassBeginInfo::default()
+                .render_pass(self.hdr_rp)
+                .framebuffer(self.offscreen.hdr_fb)
+                .render_area(vk::Rect2D { offset: vk::Offset2D { x: 0, y: 0 }, extent: vk::Extent2D { width: fw, height: fh } })
+                .clear_values(&hdr_clears);
+            dev.cmd_begin_render_pass(cmd, &rp_b, vk::SubpassContents::INLINE);
+            set_vp_sc(dev, cmd, 0.0, fh as f32, fw as f32, -(fh as f32), fw, fh);
+
+            if scene.render_3d {
+                // 2a. Himmel
+                let sky_pc = SkyPC {
+                    vp_no_trans: vp_no_trans.to_cols_array_2d(),
+                    zenith: [self.zen.x, self.zen.y, self.zen.z, self.night],
+                    horizon: [self.hor.x, self.hor.y, self.hor.z, self.time],
+                    sun_dir: [self.sun_dir.x, self.sun_dir.y, self.sun_dir.z, 0.0],
+                    sun_col: [self.sun_col.x, self.sun_col.y, self.sun_col.z, 0.0],
+                };
+                dev.cmd_bind_pipeline(cmd, vk::PipelineBindPoint::GRAPHICS, self.sky_pipe.pipeline);
+                dev.cmd_push_constants(
+                    cmd,
+                    self.sky_pipe.layout,
+                    vk::ShaderStageFlags::VERTEX | vk::ShaderStageFlags::FRAGMENT,
+                    0,
+                    as_bytes(std::slice::from_ref(&sky_pc)),
+                );
+                dev.cmd_bind_vertex_buffers(cmd, 0, &[self.sky_vbo.buf], &[0]);
+                dev.cmd_draw(cmd, 36, 1, 0, 0);
+                self.last_draw_calls += 1;
+
+                // Sichtbare Chunks vorfiltern
+                let mut visible: Vec<&GpuSection> = Vec::with_capacity(self.sections.len());
+                for s in self.sections.values() {
+                    let ox = (s.cx * CS) as f32;
+                    let oy = (s.cy * CS) as f32;
+                    let oz = (s.cz * CS) as f32;
+                    if frustum.intersects_aabb(Vec3::new(ox, oy, oz), Vec3::new(ox + CS as f32, oy + CS as f32, oz + CS as f32)) {
+                        visible.push(s);
+                    }
+                }
+                self.last_drawn_sections = visible.len();
+
+                // 2b. Voxy-ähnliche Fern-LOD-Ringe (1 einziger Draw Call für ~3000 Blöcke!)
+                if self.lod_enabled && self.lod_idx_count > 0 {
+                    if let (Some(lvbo), Some(libo)) = (&self.lod_vbo, &self.lod_ibo) {
+                        dev.cmd_bind_pipeline(cmd, vk::PipelineBindPoint::GRAPHICS, self.lod_pipe.pipeline);
+                        dev.cmd_bind_descriptor_sets(cmd, vk::PipelineBindPoint::GRAPHICS, self.lod_pipe.layout, 0, &[self.box_sets[fi]], &[]);
+                        dev.cmd_bind_vertex_buffers(cmd, 0, &[lvbo.buf], &[0]);
+                        dev.cmd_bind_index_buffer(cmd, libo.buf, 0, vk::IndexType::UINT32);
+                        dev.cmd_draw_indexed(cmd, self.lod_idx_count, 1, 0, 0, 0);
+                        self.last_draw_calls += 1;
+                    }
+                }
+
+                // 2c. Terrain Opak (ein einziger Vertex/Index-Arena-Bind!)
+                dev.cmd_bind_pipeline(cmd, vk::PipelineBindPoint::GRAPHICS, self.terrain_op_pipe.pipeline);
+                dev.cmd_bind_descriptor_sets(cmd, vk::PipelineBindPoint::GRAPHICS, self.terrain_op_pipe.layout, 0, &[self.terrain_sets[fi]], &[]);
+                dev.cmd_bind_vertex_buffers(cmd, 0, &[self.vert_arena.buf.buf], &[0]);
+                let mut cur_u32: Option<bool> = None;
+                for s in &visible {
+                    if let Some(m) = &s.op {
+                        let pc = TerrainPC { origin: [(s.cx * CS) as f32, (s.cy * CS) as f32, (s.cz * CS) as f32], is_water: 0 };
+                        dev.cmd_push_constants(cmd, self.terrain_op_pipe.layout, vk::ShaderStageFlags::VERTEX | vk::ShaderStageFlags::FRAGMENT, 0, as_bytes(std::slice::from_ref(&pc)));
+                        bind_idx_if_needed(dev, cmd, m.idx_kind, &mut cur_u32, self.idx16_arena.buf.buf, self.idx32_arena.buf.buf);
+                        dev.cmd_draw_indexed(cmd, m.idx_count, 1, m.first_idx, m.first_vert, 0);
+                        self.last_draw_calls += 1;
+                    }
+                }
+
+                // 2c. Terrain Cutout (Laub/Pflanzen, Double-Sided)
+                dev.cmd_bind_pipeline(cmd, vk::PipelineBindPoint::GRAPHICS, self.terrain_cut_pipe.pipeline);
+                for s in &visible {
+                    if let Some(m) = &s.cut {
+                        let pc = TerrainPC { origin: [(s.cx * CS) as f32, (s.cy * CS) as f32, (s.cz * CS) as f32], is_water: 0 };
+                        dev.cmd_push_constants(cmd, self.terrain_cut_pipe.layout, vk::ShaderStageFlags::VERTEX | vk::ShaderStageFlags::FRAGMENT, 0, as_bytes(std::slice::from_ref(&pc)));
+                        bind_idx_if_needed(dev, cmd, m.idx_kind, &mut cur_u32, self.idx16_arena.buf.buf, self.idx32_arena.buf.buf);
+                        dev.cmd_draw_indexed(cmd, m.idx_count, 1, m.first_idx, m.first_vert, 0);
+                        self.last_draw_calls += 1;
+                    }
+                }
+
+                // 2d. Opake Box-Instanzen
+                if !self.box_opaque.is_empty() {
+                    dev.cmd_bind_pipeline(cmd, vk::PipelineBindPoint::GRAPHICS, self.box_op_pipe.pipeline);
+                    dev.cmd_bind_descriptor_sets(cmd, vk::PipelineBindPoint::GRAPHICS, self.box_op_pipe.layout, 0, &[self.box_sets[fi]], &[]);
+                    dev.cmd_bind_vertex_buffers(cmd, 0, &[self.box_vbo.buf, box_buf], &[0, 0]);
+                    dev.cmd_draw(cmd, 36, self.box_opaque.len() as u32, 0, 0);
+                    self.last_draw_calls += 1;
+                }
+
+                // 2e. Billboard Item-Drops
+                if !self.sprites.is_empty() {
+                    let inv_v = scene.view.inverse();
+                    let right = inv_v.x_axis.truncate().normalize();
+                    let up = inv_v.y_axis.truncate().normalize();
+                    let sp_pc = SpritePC {
+                        vp: vp.to_cols_array_2d(),
+                        right: [right.x, right.y, right.z, 0.0],
+                        up: [up.x, up.y, up.z, 0.0],
+                    };
+                    dev.cmd_bind_pipeline(cmd, vk::PipelineBindPoint::GRAPHICS, self.sprite_pipe.pipeline);
+                    dev.cmd_bind_descriptor_sets(cmd, vk::PipelineBindPoint::GRAPHICS, self.sprite_pipe.layout, 0, &[self.sprite_set], &[]);
+                    dev.cmd_push_constants(cmd, self.sprite_pipe.layout, vk::ShaderStageFlags::VERTEX, 0, as_bytes(std::slice::from_ref(&sp_pc)));
+                    dev.cmd_bind_vertex_buffers(cmd, 0, &[self.sprite_vbo.buf, sprite_buf], &[0, 0]);
+                    dev.cmd_draw(cmd, 6, self.sprites.len() as u32, 0, 0);
+                    self.last_draw_calls += 1;
+                }
+
+                // 2f. Wasser (transparent, Depth-Write aus)
+                dev.cmd_bind_pipeline(cmd, vk::PipelineBindPoint::GRAPHICS, self.terrain_wat_pipe.pipeline);
+                dev.cmd_bind_descriptor_sets(cmd, vk::PipelineBindPoint::GRAPHICS, self.terrain_wat_pipe.layout, 0, &[self.terrain_sets[fi]], &[]);
+                dev.cmd_bind_vertex_buffers(cmd, 0, &[self.vert_arena.buf.buf], &[0]);
+                let mut cur_u32_w: Option<bool> = None;
+                for s in &visible {
+                    if let Some(m) = &s.wat {
+                        let pc = TerrainPC { origin: [(s.cx * CS) as f32, (s.cy * CS) as f32, (s.cz * CS) as f32], is_water: 1 };
+                        dev.cmd_push_constants(cmd, self.terrain_wat_pipe.layout, vk::ShaderStageFlags::VERTEX | vk::ShaderStageFlags::FRAGMENT, 0, as_bytes(std::slice::from_ref(&pc)));
+                        bind_idx_if_needed(dev, cmd, m.idx_kind, &mut cur_u32_w, self.idx16_arena.buf.buf, self.idx32_arena.buf.buf);
+                        dev.cmd_draw_indexed(cmd, m.idx_count, 1, m.first_idx, m.first_vert, 0);
+                        self.last_draw_calls += 1;
+                    }
+                }
+
+                // 2g. Transparente Box-Instanzen
+                if !self.box_trans.is_empty() {
+                    let tr_off = (self.box_opaque.len() * std::mem::size_of::<BoxInstance>()) as vk::DeviceSize;
+                    dev.cmd_bind_pipeline(cmd, vk::PipelineBindPoint::GRAPHICS, self.box_tr_pipe.pipeline);
+                    dev.cmd_bind_descriptor_sets(cmd, vk::PipelineBindPoint::GRAPHICS, self.box_tr_pipe.layout, 0, &[self.box_sets[fi]], &[]);
+                    dev.cmd_bind_vertex_buffers(cmd, 0, &[self.box_vbo.buf, box_buf], &[0, tr_off]);
+                    dev.cmd_draw(cmd, 36, self.box_trans.len() as u32, 0, 0);
+                    self.last_draw_calls += 1;
+                }
+            }
+            dev.cmd_end_render_pass(cmd);
+
+            // 3. Bloom (Half-Res Bright + 2× Separable Gaussian Blur)
+            if scene.render_3d && self.bloom_enabled {
+                let rp0 = vk::RenderPassBeginInfo::default()
+                    .render_pass(self.bloom_rp)
+                    .framebuffer(self.offscreen.bloom_fb[0])
+                    .render_area(vk::Rect2D { offset: vk::Offset2D { x: 0, y: 0 }, extent: vk::Extent2D { width: bw, height: bh } });
+                dev.cmd_begin_render_pass(cmd, &rp0, vk::SubpassContents::INLINE);
+                set_vp_sc(dev, cmd, 0.0, 0.0, bw as f32, bh as f32, bw, bh);
+                dev.cmd_bind_pipeline(cmd, vk::PipelineBindPoint::GRAPHICS, self.bright_pipe.pipeline);
+                dev.cmd_bind_descriptor_sets(cmd, vk::PipelineBindPoint::GRAPHICS, self.bright_pipe.layout, 0, &[self.bright_set], &[]);
+                let thresh = 1.02f32;
+                dev.cmd_push_constants(cmd, self.bright_pipe.layout, vk::ShaderStageFlags::FRAGMENT, 0, as_bytes(std::slice::from_ref(&thresh)));
+                dev.cmd_draw(cmd, 3, 1, 0, 0);
+                dev.cmd_end_render_pass(cmd);
+
+                let rp1 = vk::RenderPassBeginInfo::default()
+                    .render_pass(self.bloom_rp)
+                    .framebuffer(self.offscreen.bloom_fb[1])
+                    .render_area(vk::Rect2D { offset: vk::Offset2D { x: 0, y: 0 }, extent: vk::Extent2D { width: bw, height: bh } });
+                dev.cmd_begin_render_pass(cmd, &rp1, vk::SubpassContents::INLINE);
+                set_vp_sc(dev, cmd, 0.0, 0.0, bw as f32, bh as f32, bw, bh);
+                dev.cmd_bind_pipeline(cmd, vk::PipelineBindPoint::GRAPHICS, self.blur_pipe.pipeline);
+                dev.cmd_bind_descriptor_sets(cmd, vk::PipelineBindPoint::GRAPHICS, self.blur_pipe.layout, 0, &[self.blur_sets[0]], &[]);
+                let dir_h = [1.0f32 / bw as f32, 0.0f32];
+                dev.cmd_push_constants(cmd, self.blur_pipe.layout, vk::ShaderStageFlags::FRAGMENT, 0, as_bytes(&dir_h));
+                dev.cmd_draw(cmd, 3, 1, 0, 0);
+                dev.cmd_end_render_pass(cmd);
+
+                let rp2 = vk::RenderPassBeginInfo::default()
+                    .render_pass(self.bloom_rp)
+                    .framebuffer(self.offscreen.bloom_fb[0])
+                    .render_area(vk::Rect2D { offset: vk::Offset2D { x: 0, y: 0 }, extent: vk::Extent2D { width: bw, height: bh } });
+                dev.cmd_begin_render_pass(cmd, &rp2, vk::SubpassContents::INLINE);
+                set_vp_sc(dev, cmd, 0.0, 0.0, bw as f32, bh as f32, bw, bh);
+                dev.cmd_bind_pipeline(cmd, vk::PipelineBindPoint::GRAPHICS, self.blur_pipe.pipeline);
+                dev.cmd_bind_descriptor_sets(cmd, vk::PipelineBindPoint::GRAPHICS, self.blur_pipe.layout, 0, &[self.blur_sets[1]], &[]);
+                let dir_v = [0.0f32, 1.0f32 / bh as f32];
+                dev.cmd_push_constants(cmd, self.blur_pipe.layout, vk::ShaderStageFlags::FRAGMENT, 0, as_bytes(&dir_v));
+                dev.cmd_draw(cmd, 3, 1, 0, 0);
+                dev.cmd_end_render_pass(cmd);
+                self.last_draw_calls += 3;
+            }
+
+            // 4. Present-Pass: Finale Komposition (ACES Filmic + sRGB) -> 2D-Pixel-UI
+            let pr_b = vk::RenderPassBeginInfo::default()
+                .render_pass(self.present_rp)
+                .framebuffer(self.present_fbs[img_idx])
+                .render_area(vk::Rect2D { offset: vk::Offset2D { x: 0, y: 0 }, extent: vk::Extent2D { width: sc_w, height: sc_h } });
+            dev.cmd_begin_render_pass(cmd, &pr_b, vk::SubpassContents::INLINE);
+            set_vp_sc(dev, cmd, 0.0, 0.0, sc_w as f32, sc_h as f32, sc_w, sc_h);
+
+            let comp_pc = [
+                if scene.render_3d && self.bloom_enabled { 0.42f32 } else { 0.0 },
+                0.32f32,
+                self.warm,
+                scene.hurt_flash,
+            ];
+            dev.cmd_bind_pipeline(cmd, vk::PipelineBindPoint::GRAPHICS, self.comp_pipe.pipeline);
+            dev.cmd_bind_descriptor_sets(cmd, vk::PipelineBindPoint::GRAPHICS, self.comp_pipe.layout, 0, &[self.comp_set], &[]);
+            dev.cmd_push_constants(cmd, self.comp_pipe.layout, vk::ShaderStageFlags::FRAGMENT, 0, as_bytes(&comp_pc));
+            dev.cmd_draw(cmd, 3, 1, 0, 0);
+            self.last_draw_calls += 1;
+
+            if !ui.verts.is_empty() {
+                dev.cmd_bind_pipeline(cmd, vk::PipelineBindPoint::GRAPHICS, self.ui_pipe.pipeline);
+                dev.cmd_bind_vertex_buffers(cmd, 0, &[ui_buf], &[0]);
+                let sx = sc_w as f32 / ui.vw;
+                let sy = sc_h as f32 / ui.vh;
+                for b in &ui.batches {
+                    let scissor = if let Some((cx, cy, cw, ch)) = b.clip {
+                        let lx = (cx as f32 * sx).round().max(0.0) as i32;
+                        let ly = (cy as f32 * sy).round().max(0.0) as i32;
+                        let lw = (cw as f32 * sx).round().max(0.0) as u32;
+                        let lh = (ch as f32 * sy).round().max(0.0) as u32;
+                        vk::Rect2D {
+                            offset: vk::Offset2D { x: lx, y: ly },
+                            extent: vk::Extent2D {
+                                width: lw.min(sc_w.saturating_sub(lx as u32)),
+                                height: lh.min(sc_h.saturating_sub(ly as u32)),
+                            },
+                        }
+                    } else {
+                        vk::Rect2D { offset: vk::Offset2D { x: 0, y: 0 }, extent: vk::Extent2D { width: sc_w, height: sc_h } }
+                    };
+                    dev.cmd_set_scissor(cmd, 0, &[scissor]);
+                    let (ds, use_tex) = match b.tex {
+                        None => (self.ui_sets[0], 0),
+                        Some(UiTex::Font) => (self.ui_sets[0], 1),
+                        Some(UiTex::Icon) => (self.ui_sets[1], 1),
+                        Some(UiTex::Map) => (self.ui_sets[2], 1),
+                    };
+                    dev.cmd_bind_descriptor_sets(cmd, vk::PipelineBindPoint::GRAPHICS, self.ui_pipe.layout, 0, &[ds], &[]);
+                    let pc = UiPC { size: [ui.vw, ui.vh], use_tex, _pad: 0 };
+                    dev.cmd_push_constants(cmd, self.ui_pipe.layout, vk::ShaderStageFlags::VERTEX | vk::ShaderStageFlags::FRAGMENT, 0, as_bytes(std::slice::from_ref(&pc)));
+                    dev.cmd_draw(cmd, b.count, 1, b.start, 0);
+                }
+            }
+            dev.cmd_end_render_pass(cmd);
+            dev.end_command_buffer(cmd).unwrap();
+
+            let wait_sems = [image_avail];
+            let wait_stages = [vk::PipelineStageFlags::COLOR_ATTACHMENT_OUTPUT];
+            let sig_sems = [self.render_finished[img_idx]];
+            let sub = vk::SubmitInfo::default()
+                .wait_semaphores(&wait_sems)
+                .wait_dst_stage_mask(&wait_stages)
+                .command_buffers(std::slice::from_ref(&cmd))
+                .signal_semaphores(&sig_sems);
+            dev.queue_submit(self.ctx.queue, &[sub], fence).unwrap();
+
+            let img_u32 = img_idx as u32;
+            let pres = vk::PresentInfoKHR::default()
+                .wait_semaphores(&sig_sems)
+                .swapchains(std::slice::from_ref(&self.swapchain.handle))
+                .image_indices(std::slice::from_ref(&img_u32));
+            match self.ctx.swapchain_loader.queue_present(self.ctx.queue, &pres) {
+                Ok(suboptimal) => {
+                    if suboptimal {
+                        self.swapchain_dirty = true;
+                    }
+                }
+                Err(vk::Result::ERROR_OUT_OF_DATE_KHR) => {
+                    self.swapchain_dirty = true;
+                }
+                Err(e) => panic!("queue_present fehlgeschlagen: {e:?}"),
+            }
+        }
+
+        self.box_opaque.clear();
+        self.box_trans.clear();
+        self.sprites.clear();
+        self.frame_idx = (self.frame_idx + 1) % MAX_FRAMES;
+        self.frame_waited = false;
+        self.epoch = self.epoch.wrapping_add(1);
+    }
 }
 
-unsafe fn make_hdr_fbo(gl: &glow::Context, w: i32, h: i32) -> (glow::Framebuffer, glow::Texture, glow::Renderbuffer) {
-    let tex = gl.create_texture().unwrap();
-    gl.bind_texture(glow::TEXTURE_2D, Some(tex));
-    gl.tex_image_2d(glow::TEXTURE_2D, 0, glow::RGBA16F as i32, w, h, 0, glow::RGBA, glow::HALF_FLOAT, None);
-    gl.tex_parameter_i32(glow::TEXTURE_2D, glow::TEXTURE_MIN_FILTER, glow::LINEAR as i32);
-    gl.tex_parameter_i32(glow::TEXTURE_2D, glow::TEXTURE_MAG_FILTER, glow::LINEAR as i32);
-    gl.tex_parameter_i32(glow::TEXTURE_2D, glow::TEXTURE_WRAP_S, glow::CLAMP_TO_EDGE as i32);
-    gl.tex_parameter_i32(glow::TEXTURE_2D, glow::TEXTURE_WRAP_T, glow::CLAMP_TO_EDGE as i32);
-
-    let rbo = gl.create_renderbuffer().unwrap();
-    gl.bind_renderbuffer(glow::RENDERBUFFER, Some(rbo));
-    gl.renderbuffer_storage(glow::RENDERBUFFER, glow::DEPTH_COMPONENT24, w, h);
-
-    let fbo = gl.create_framebuffer().unwrap();
-    gl.bind_framebuffer(glow::FRAMEBUFFER, Some(fbo));
-    gl.framebuffer_texture_2d(glow::FRAMEBUFFER, glow::COLOR_ATTACHMENT0, glow::TEXTURE_2D, Some(tex), 0);
-    gl.framebuffer_renderbuffer(glow::FRAMEBUFFER, glow::DEPTH_ATTACHMENT, glow::RENDERBUFFER, Some(rbo));
-    gl.bind_framebuffer(glow::FRAMEBUFFER, None);
-    (fbo, tex, rbo)
+impl Drop for VkRenderer {
+    fn drop(&mut self) {
+        unsafe {
+            let dev = &self.ctx.device;
+            let _ = dev.device_wait_idle();
+            self.sections.clear();
+            self.retire_allocs.clear();
+            self.vert_arena.reset();
+            self.idx16_arena.reset();
+            self.idx32_arena.reset();
+            self.vert_arena.destroy(dev);
+            self.idx16_arena.destroy(dev);
+            self.idx32_arena.destroy(dev);
+            for (_, b) in self.retire.drain(..) {
+                b.destroy(dev);
+            }
+            if let Some(b) = self.lod_vbo.take() { b.destroy(dev); }
+            if let Some(b) = self.lod_ibo.take() { b.destroy(dev); }
+            for f in &self.frames {
+                dev.unmap_memory(f.ubo.mem);
+                dev.unmap_memory(f.box_buf.mem);
+                dev.unmap_memory(f.sprite_buf.mem);
+                dev.unmap_memory(f.ui_buf.mem);
+                dev.unmap_memory(f.staging.mem);
+                f.ubo.destroy(dev);
+                f.box_buf.destroy(dev);
+                f.sprite_buf.destroy(dev);
+                f.ui_buf.destroy(dev);
+                f.staging.destroy(dev);
+                dev.destroy_semaphore(f.image_avail, None);
+                dev.destroy_fence(f.fence, None);
+            }
+            for &s in &self.render_finished {
+                dev.destroy_semaphore(s, None);
+            }
+            for &fb in &self.present_fbs {
+                dev.destroy_framebuffer(fb, None);
+            }
+            self.swapchain.destroy(&self.ctx);
+            self.offscreen.destroy(dev);
+            dev.destroy_framebuffer(self.shadow_fb, None);
+            self.shadow_img.destroy(dev);
+            self.atlas_tex.destroy(dev);
+            self.icon_tex.destroy(dev);
+            self.map_tex.destroy(dev);
+            self.font_tex.destroy(dev);
+            dev.destroy_sampler(self.atlas_sampler, None);
+            dev.destroy_sampler(self.nearest_sampler, None);
+            dev.destroy_sampler(self.linear_sampler, None);
+            self.sky_vbo.destroy(dev);
+            self.box_vbo.destroy(dev);
+            self.sprite_vbo.destroy(dev);
+            self.depth_pipe.destroy(dev);
+            self.sky_pipe.destroy(dev);
+            self.terrain_op_pipe.destroy(dev);
+            self.terrain_cut_pipe.destroy(dev);
+            self.terrain_wat_pipe.destroy(dev);
+            self.lod_pipe.destroy(dev);
+            self.box_op_pipe.destroy(dev);
+            self.box_tr_pipe.destroy(dev);
+            self.sprite_pipe.destroy(dev);
+            self.bright_pipe.destroy(dev);
+            self.blur_pipe.destroy(dev);
+            self.comp_pipe.destroy(dev);
+            self.ui_pipe.destroy(dev);
+            dev.destroy_descriptor_pool(self.desc_pool, None);
+            dev.destroy_descriptor_set_layout(self.terrain_dsl, None);
+            dev.destroy_descriptor_set_layout(self.depth_dsl, None);
+            dev.destroy_descriptor_set_layout(self.box_dsl, None);
+            dev.destroy_descriptor_set_layout(self.single_tex_dsl, None);
+            dev.destroy_descriptor_set_layout(self.comp_dsl, None);
+            dev.destroy_render_pass(self.shadow_rp, None);
+            dev.destroy_render_pass(self.hdr_rp, None);
+            dev.destroy_render_pass(self.bloom_rp, None);
+            dev.destroy_render_pass(self.present_rp, None);
+        }
+    }
 }
 
-unsafe fn make_color_fbo(gl: &glow::Context, w: i32, h: i32) -> (glow::Framebuffer, glow::Texture) {
-    let tex = gl.create_texture().unwrap();
-    gl.bind_texture(glow::TEXTURE_2D, Some(tex));
-    gl.tex_image_2d(glow::TEXTURE_2D, 0, glow::RGBA16F as i32, w, h, 0, glow::RGBA, glow::HALF_FLOAT, None);
-    gl.tex_parameter_i32(glow::TEXTURE_2D, glow::TEXTURE_MIN_FILTER, glow::LINEAR as i32);
-    gl.tex_parameter_i32(glow::TEXTURE_2D, glow::TEXTURE_MAG_FILTER, glow::LINEAR as i32);
-    gl.tex_parameter_i32(glow::TEXTURE_2D, glow::TEXTURE_WRAP_S, glow::CLAMP_TO_EDGE as i32);
-    gl.tex_parameter_i32(glow::TEXTURE_2D, glow::TEXTURE_WRAP_T, glow::CLAMP_TO_EDGE as i32);
-    let fbo = gl.create_framebuffer().unwrap();
-    gl.bind_framebuffer(glow::FRAMEBUFFER, Some(fbo));
-    gl.framebuffer_texture_2d(glow::FRAMEBUFFER, glow::COLOR_ATTACHMENT0, glow::TEXTURE_2D, Some(tex), 0);
-    gl.bind_framebuffer(glow::FRAMEBUFFER, None);
-    (fbo, tex)
+#[inline]
+unsafe fn bind_idx_if_needed(
+    dev: &ash::Device,
+    cmd: vk::CommandBuffer,
+    kind: ArenaKind,
+    cur_u32: &mut Option<bool>,
+    idx16_buf: vk::Buffer,
+    idx32_buf: vk::Buffer,
+) {
+    let want_u32 = matches!(kind, ArenaKind::Idx32);
+    if *cur_u32 != Some(want_u32) {
+        if want_u32 {
+            dev.cmd_bind_index_buffer(cmd, idx32_buf, 0, vk::IndexType::UINT32);
+        } else {
+            dev.cmd_bind_index_buffer(cmd, idx16_buf, 0, vk::IndexType::UINT16);
+        }
+        *cur_u32 = Some(want_u32);
+    }
+}
+
+#[inline]
+fn as_bytes<T>(s: &[T]) -> &[u8] {
+    unsafe { std::slice::from_raw_parts(s.as_ptr() as *const u8, std::mem::size_of_val(s)) }
+}
+
+unsafe fn set_vp_sc(dev: &ash::Device, cmd: vk::CommandBuffer, x: f32, y: f32, w: f32, h: f32, sc_w: u32, sc_h: u32) {
+    let vp = vk::Viewport { x, y, width: w, height: h, min_depth: 0.0, max_depth: 1.0 };
+    let sc = vk::Rect2D { offset: vk::Offset2D { x: 0, y: 0 }, extent: vk::Extent2D { width: sc_w, height: sc_h } };
+    dev.cmd_set_viewport(cmd, 0, &[vp]);
+    dev.cmd_set_scissor(cmd, 0, &[sc]);
+}
+
+fn create_frame_sync(ctx: &VkContext) -> FrameSync {
+    let dev = &ctx.device;
+    let host_props = vk::MemoryPropertyFlags::HOST_VISIBLE | vk::MemoryPropertyFlags::HOST_COHERENT;
+    let cmd = unsafe {
+        let info = vk::CommandBufferAllocateInfo::default()
+            .command_pool(ctx.cmd_pool)
+            .level(vk::CommandBufferLevel::PRIMARY)
+            .command_buffer_count(1);
+        dev.allocate_command_buffers(&info).unwrap()[0]
+    };
+    let fence = unsafe {
+        let info = vk::FenceCreateInfo::default().flags(vk::FenceCreateFlags::SIGNALED);
+        dev.create_fence(&info, None).unwrap()
+    };
+    let image_avail = unsafe { dev.create_semaphore(&vk::SemaphoreCreateInfo::default(), None).unwrap() };
+    let ubo = ctx.create_buffer(std::mem::size_of::<FrameUbo>() as u64, vk::BufferUsageFlags::UNIFORM_BUFFER, host_props);
+    let box_buf = ctx.create_buffer(256 * 1024, vk::BufferUsageFlags::VERTEX_BUFFER, host_props);
+    let sprite_buf = ctx.create_buffer(64 * 1024, vk::BufferUsageFlags::VERTEX_BUFFER, host_props);
+    let ui_buf = ctx.create_buffer(512 * 1024, vk::BufferUsageFlags::VERTEX_BUFFER, host_props);
+    let staging = ctx.create_buffer(STAGING_SIZE, vk::BufferUsageFlags::TRANSFER_SRC, host_props);
+    unsafe {
+        let ubo_ptr = dev.map_memory(ubo.mem, 0, ubo.size, vk::MemoryMapFlags::empty()).unwrap() as *mut u8;
+        let box_ptr = dev.map_memory(box_buf.mem, 0, box_buf.size, vk::MemoryMapFlags::empty()).unwrap() as *mut u8;
+        let sprite_ptr = dev.map_memory(sprite_buf.mem, 0, sprite_buf.size, vk::MemoryMapFlags::empty()).unwrap() as *mut u8;
+        let ui_ptr = dev.map_memory(ui_buf.mem, 0, ui_buf.size, vk::MemoryMapFlags::empty()).unwrap() as *mut u8;
+        let staging_ptr = dev.map_memory(staging.mem, 0, staging.size, vk::MemoryMapFlags::empty()).unwrap() as *mut u8;
+        FrameSync { cmd, fence, image_avail, ubo, ubo_ptr, box_buf, box_ptr, sprite_buf, sprite_ptr, ui_buf, ui_ptr, staging, staging_ptr, staging_cursor: 0 }
+    }
+}
+
+fn create_semaphores(dev: &ash::Device, count: usize) -> Vec<vk::Semaphore> {
+    (0..count)
+        .map(|_| unsafe { dev.create_semaphore(&vk::SemaphoreCreateInfo::default(), None).unwrap() })
+        .collect()
+}
+
+fn create_present_framebuffers(dev: &ash::Device, rp: vk::RenderPass, sc: &Swapchain) -> Vec<vk::Framebuffer> {
+    sc.views
+        .iter()
+        .map(|&v| unsafe {
+            let info = vk::FramebufferCreateInfo::default()
+                .render_pass(rp)
+                .attachments(std::slice::from_ref(&v))
+                .width(sc.extent.width)
+                .height(sc.extent.height)
+                .layers(1);
+            dev.create_framebuffer(&info, None).unwrap()
+        })
+        .collect()
+}
+
+fn create_offscreen(ctx: &VkContext, hdr_rp: vk::RenderPass, bloom_rp: vk::RenderPass, w: u32, h: u32) -> OffscreenSet {
+    let w = w.max(1);
+    let h = h.max(1);
+    let bw = (w / 2).max(1);
+    let bh = (h / 2).max(1);
+    let hdr_col = ctx.create_image(
+        w, h, 1, 1, vk::Format::R16G16B16A16_SFLOAT,
+        vk::ImageUsageFlags::COLOR_ATTACHMENT | vk::ImageUsageFlags::SAMPLED,
+        vk::ImageAspectFlags::COLOR, vk::ImageViewType::TYPE_2D,
+    );
+    let hdr_depth = ctx.create_image(
+        w, h, 1, 1, ctx.depth_format,
+        vk::ImageUsageFlags::DEPTH_STENCIL_ATTACHMENT,
+        vk::ImageAspectFlags::DEPTH, vk::ImageViewType::TYPE_2D,
+    );
+    let hdr_fb = unsafe {
+        let atts = [hdr_col.view, hdr_depth.view];
+        let info = vk::FramebufferCreateInfo::default()
+            .render_pass(hdr_rp)
+            .attachments(&atts)
+            .width(w).height(h).layers(1);
+        ctx.device.create_framebuffer(&info, None).unwrap()
+    };
+    let bloom_img = [
+        ctx.create_image(
+            bw, bh, 1, 1, vk::Format::R16G16B16A16_SFLOAT,
+            vk::ImageUsageFlags::COLOR_ATTACHMENT | vk::ImageUsageFlags::SAMPLED,
+            vk::ImageAspectFlags::COLOR, vk::ImageViewType::TYPE_2D,
+        ),
+        ctx.create_image(
+            bw, bh, 1, 1, vk::Format::R16G16B16A16_SFLOAT,
+            vk::ImageUsageFlags::COLOR_ATTACHMENT | vk::ImageUsageFlags::SAMPLED,
+            vk::ImageAspectFlags::COLOR, vk::ImageViewType::TYPE_2D,
+        ),
+    ];
+    let bloom_fb = [0, 1].map(|i| unsafe {
+        let info = vk::FramebufferCreateInfo::default()
+            .render_pass(bloom_rp)
+            .attachments(std::slice::from_ref(&bloom_img[i].view))
+            .width(bw).height(bh).layers(1);
+        ctx.device.create_framebuffer(&info, None).unwrap()
+    });
+    // Initiale Layouts setzen, damit auch ohne Bloom/3D kein UNDEFINED gesampelt wird
+    ctx.immediate_submit(|dev, cmd| unsafe {
+        vk_ctx::barrier_image(
+            dev, cmd, hdr_col.img,
+            vk::ImageLayout::UNDEFINED, vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL,
+            vk::ImageAspectFlags::COLOR, 0, 1, 0, 1,
+        );
+        for i in 0..2 {
+            vk_ctx::barrier_image(
+                dev, cmd, bloom_img[i].img,
+                vk::ImageLayout::UNDEFINED, vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL,
+                vk::ImageAspectFlags::COLOR, 0, 1, 0, 1,
+            );
+        }
+    });
+    OffscreenSet { hdr_col, hdr_depth, hdr_fb, bloom_img, bloom_fb, w, h }
+}
+
+fn update_offscreen_descs(
+    dev: &ash::Device,
+    off: &OffscreenSet,
+    linear_sampler: vk::Sampler,
+    bright_set: vk::DescriptorSet,
+    blur_sets: [vk::DescriptorSet; 2],
+    comp_set: vk::DescriptorSet,
+) {
+    write_img_desc(dev, bright_set, 0, off.hdr_col.view, linear_sampler);
+    write_img_desc(dev, blur_sets[0], 0, off.bloom_img[0].view, linear_sampler);
+    write_img_desc(dev, blur_sets[1], 0, off.bloom_img[1].view, linear_sampler);
+    write_img_desc(dev, comp_set, 0, off.hdr_col.view, linear_sampler);
+    write_img_desc(dev, comp_set, 1, off.bloom_img[0].view, linear_sampler);
+}
+
+fn create_depth_render_pass(dev: &ash::Device, depth_fmt: vk::Format) -> vk::RenderPass {
+    let att = vk::AttachmentDescription::default()
+        .format(depth_fmt)
+        .samples(vk::SampleCountFlags::TYPE_1)
+        .load_op(vk::AttachmentLoadOp::CLEAR)
+        .store_op(vk::AttachmentStoreOp::STORE)
+        .stencil_load_op(vk::AttachmentLoadOp::DONT_CARE)
+        .stencil_store_op(vk::AttachmentStoreOp::DONT_CARE)
+        .initial_layout(vk::ImageLayout::UNDEFINED)
+        .final_layout(vk::ImageLayout::DEPTH_STENCIL_READ_ONLY_OPTIMAL);
+    let dref = vk::AttachmentReference { attachment: 0, layout: vk::ImageLayout::DEPTH_STENCIL_ATTACHMENT_OPTIMAL };
+    let sub = vk::SubpassDescription::default()
+        .pipeline_bind_point(vk::PipelineBindPoint::GRAPHICS)
+        .depth_stencil_attachment(&dref);
+    let deps = [
+        vk::SubpassDependency::default()
+            .src_subpass(vk::SUBPASS_EXTERNAL)
+            .dst_subpass(0)
+            .src_stage_mask(vk::PipelineStageFlags::FRAGMENT_SHADER)
+            .dst_stage_mask(vk::PipelineStageFlags::EARLY_FRAGMENT_TESTS)
+            .src_access_mask(vk::AccessFlags::SHADER_READ)
+            .dst_access_mask(vk::AccessFlags::DEPTH_STENCIL_ATTACHMENT_WRITE),
+        vk::SubpassDependency::default()
+            .src_subpass(0)
+            .dst_subpass(vk::SUBPASS_EXTERNAL)
+            .src_stage_mask(vk::PipelineStageFlags::LATE_FRAGMENT_TESTS)
+            .dst_stage_mask(vk::PipelineStageFlags::FRAGMENT_SHADER)
+            .src_access_mask(vk::AccessFlags::DEPTH_STENCIL_ATTACHMENT_WRITE)
+            .dst_access_mask(vk::AccessFlags::SHADER_READ),
+    ];
+    let info = vk::RenderPassCreateInfo::default()
+        .attachments(std::slice::from_ref(&att))
+        .subpasses(std::slice::from_ref(&sub))
+        .dependencies(&deps);
+    unsafe { dev.create_render_pass(&info, None).unwrap() }
+}
+
+fn create_hdr_render_pass(dev: &ash::Device, depth_fmt: vk::Format) -> vk::RenderPass {
+    let atts = [
+        vk::AttachmentDescription::default()
+            .format(vk::Format::R16G16B16A16_SFLOAT)
+            .samples(vk::SampleCountFlags::TYPE_1)
+            .load_op(vk::AttachmentLoadOp::CLEAR)
+            .store_op(vk::AttachmentStoreOp::STORE)
+            .stencil_load_op(vk::AttachmentLoadOp::DONT_CARE)
+            .stencil_store_op(vk::AttachmentStoreOp::DONT_CARE)
+            .initial_layout(vk::ImageLayout::UNDEFINED)
+            .final_layout(vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL),
+        vk::AttachmentDescription::default()
+            .format(depth_fmt)
+            .samples(vk::SampleCountFlags::TYPE_1)
+            .load_op(vk::AttachmentLoadOp::CLEAR)
+            .store_op(vk::AttachmentStoreOp::DONT_CARE)
+            .stencil_load_op(vk::AttachmentLoadOp::DONT_CARE)
+            .stencil_store_op(vk::AttachmentStoreOp::DONT_CARE)
+            .initial_layout(vk::ImageLayout::UNDEFINED)
+            .final_layout(vk::ImageLayout::DEPTH_STENCIL_ATTACHMENT_OPTIMAL),
+    ];
+    let cref = vk::AttachmentReference { attachment: 0, layout: vk::ImageLayout::COLOR_ATTACHMENT_OPTIMAL };
+    let dref = vk::AttachmentReference { attachment: 1, layout: vk::ImageLayout::DEPTH_STENCIL_ATTACHMENT_OPTIMAL };
+    let sub = vk::SubpassDescription::default()
+        .pipeline_bind_point(vk::PipelineBindPoint::GRAPHICS)
+        .color_attachments(std::slice::from_ref(&cref))
+        .depth_stencil_attachment(&dref);
+    let deps = [
+        vk::SubpassDependency::default()
+            .src_subpass(vk::SUBPASS_EXTERNAL)
+            .dst_subpass(0)
+            .src_stage_mask(vk::PipelineStageFlags::FRAGMENT_SHADER | vk::PipelineStageFlags::LATE_FRAGMENT_TESTS)
+            .dst_stage_mask(vk::PipelineStageFlags::COLOR_ATTACHMENT_OUTPUT | vk::PipelineStageFlags::EARLY_FRAGMENT_TESTS)
+            .src_access_mask(vk::AccessFlags::SHADER_READ | vk::AccessFlags::DEPTH_STENCIL_ATTACHMENT_WRITE)
+            .dst_access_mask(vk::AccessFlags::COLOR_ATTACHMENT_WRITE | vk::AccessFlags::DEPTH_STENCIL_ATTACHMENT_WRITE),
+        vk::SubpassDependency::default()
+            .src_subpass(0)
+            .dst_subpass(vk::SUBPASS_EXTERNAL)
+            .src_stage_mask(vk::PipelineStageFlags::COLOR_ATTACHMENT_OUTPUT)
+            .dst_stage_mask(vk::PipelineStageFlags::FRAGMENT_SHADER)
+            .src_access_mask(vk::AccessFlags::COLOR_ATTACHMENT_WRITE)
+            .dst_access_mask(vk::AccessFlags::SHADER_READ),
+    ];
+    let info = vk::RenderPassCreateInfo::default()
+        .attachments(&atts)
+        .subpasses(std::slice::from_ref(&sub))
+        .dependencies(&deps);
+    unsafe { dev.create_render_pass(&info, None).unwrap() }
+}
+
+fn create_color_render_pass(
+    dev: &ash::Device,
+    fmt: vk::Format,
+    final_layout: vk::ImageLayout,
+    load_op: vk::AttachmentLoadOp,
+) -> vk::RenderPass {
+    let att = vk::AttachmentDescription::default()
+        .format(fmt)
+        .samples(vk::SampleCountFlags::TYPE_1)
+        .load_op(load_op)
+        .store_op(vk::AttachmentStoreOp::STORE)
+        .stencil_load_op(vk::AttachmentLoadOp::DONT_CARE)
+        .stencil_store_op(vk::AttachmentStoreOp::DONT_CARE)
+        .initial_layout(vk::ImageLayout::UNDEFINED)
+        .final_layout(final_layout);
+    let cref = vk::AttachmentReference { attachment: 0, layout: vk::ImageLayout::COLOR_ATTACHMENT_OPTIMAL };
+    let sub = vk::SubpassDescription::default()
+        .pipeline_bind_point(vk::PipelineBindPoint::GRAPHICS)
+        .color_attachments(std::slice::from_ref(&cref));
+    let deps = [
+        vk::SubpassDependency::default()
+            .src_subpass(vk::SUBPASS_EXTERNAL)
+            .dst_subpass(0)
+            .src_stage_mask(vk::PipelineStageFlags::FRAGMENT_SHADER | vk::PipelineStageFlags::COLOR_ATTACHMENT_OUTPUT)
+            .dst_stage_mask(vk::PipelineStageFlags::COLOR_ATTACHMENT_OUTPUT)
+            .src_access_mask(vk::AccessFlags::SHADER_READ | vk::AccessFlags::COLOR_ATTACHMENT_WRITE)
+            .dst_access_mask(vk::AccessFlags::COLOR_ATTACHMENT_WRITE),
+        vk::SubpassDependency::default()
+            .src_subpass(0)
+            .dst_subpass(vk::SUBPASS_EXTERNAL)
+            .src_stage_mask(vk::PipelineStageFlags::COLOR_ATTACHMENT_OUTPUT)
+            .dst_stage_mask(vk::PipelineStageFlags::FRAGMENT_SHADER)
+            .src_access_mask(vk::AccessFlags::COLOR_ATTACHMENT_WRITE)
+            .dst_access_mask(vk::AccessFlags::SHADER_READ),
+    ];
+    let info = vk::RenderPassCreateInfo::default()
+        .attachments(std::slice::from_ref(&att))
+        .subpasses(std::slice::from_ref(&sub))
+        .dependencies(&deps);
+    unsafe { dev.create_render_pass(&info, None).unwrap() }
+}
+
+fn create_dsl(dev: &ash::Device, bindings: &[(u32, vk::DescriptorType, vk::ShaderStageFlags)]) -> vk::DescriptorSetLayout {
+    let b: Vec<vk::DescriptorSetLayoutBinding> = bindings
+        .iter()
+        .map(|&(binding, ty, stage_flags)| {
+            vk::DescriptorSetLayoutBinding::default()
+                .binding(binding)
+                .descriptor_type(ty)
+                .descriptor_count(1)
+                .stage_flags(stage_flags)
+        })
+        .collect();
+    let info = vk::DescriptorSetLayoutCreateInfo::default().bindings(&b);
+    unsafe { dev.create_descriptor_set_layout(&info, None).unwrap() }
+}
+
+fn alloc_set(dev: &ash::Device, pool: vk::DescriptorPool, dsl: vk::DescriptorSetLayout) -> vk::DescriptorSet {
+    let info = vk::DescriptorSetAllocateInfo::default()
+        .descriptor_pool(pool)
+        .set_layouts(std::slice::from_ref(&dsl));
+    unsafe { dev.allocate_descriptor_sets(&info).unwrap()[0] }
+}
+
+fn write_img_desc(dev: &ash::Device, set: vk::DescriptorSet, binding: u32, view: vk::ImageView, sampler: vk::Sampler) {
+    write_img_desc_layout(dev, set, binding, view, sampler, vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL);
+}
+
+fn write_img_desc_layout(
+    dev: &ash::Device,
+    set: vk::DescriptorSet,
+    binding: u32,
+    view: vk::ImageView,
+    sampler: vk::Sampler,
+    image_layout: vk::ImageLayout,
+) {
+    let img_info = vk::DescriptorImageInfo {
+        sampler,
+        image_view: view,
+        image_layout,
+    };
+    let w = vk::WriteDescriptorSet::default()
+        .dst_set(set)
+        .dst_binding(binding)
+        .descriptor_type(vk::DescriptorType::COMBINED_IMAGE_SAMPLER)
+        .image_info(std::slice::from_ref(&img_info));
+    unsafe { dev.update_descriptor_sets(&[w], &[]) };
+}
+
+fn write_ubo_desc(dev: &ash::Device, set: vk::DescriptorSet, binding: u32, buf: vk::Buffer, range: u64) {
+    let buf_info = vk::DescriptorBufferInfo { buffer: buf, offset: 0, range };
+    let w = vk::WriteDescriptorSet::default()
+        .dst_set(set)
+        .dst_binding(binding)
+        .descriptor_type(vk::DescriptorType::UNIFORM_BUFFER)
+        .buffer_info(std::slice::from_ref(&buf_info));
+    unsafe { dev.update_descriptor_sets(&[w], &[]) };
+}
+
+#[allow(clippy::too_many_arguments)]
+fn build_pipeline(
+    ctx: &VkContext,
+    rp: vk::RenderPass,
+    vs_spv: &[u8],
+    fs_spv: &[u8],
+    dsls: &[vk::DescriptorSetLayout],
+    push: Option<(vk::ShaderStageFlags, u32)>,
+    bindings: &[vk::VertexInputBindingDescription],
+    attrs: &[vk::VertexInputAttributeDescription],
+    cull: vk::CullModeFlags,
+    depth_test: bool,
+    depth_write: bool,
+    depth_cmp: vk::CompareOp,
+    blend: bool,
+    depth_only: bool,
+    _ui_pass: bool,
+) -> PipelinePack {
+    let dev = &ctx.device;
+    let vs = ctx.create_shader_module(vs_spv);
+    let fs = ctx.create_shader_module(fs_spv);
+    let entry = std::ffi::CStr::from_bytes_with_nul(b"main\0").unwrap();
+    let stages = [
+        vk::PipelineShaderStageCreateInfo::default().stage(vk::ShaderStageFlags::VERTEX).module(vs).name(entry),
+        vk::PipelineShaderStageCreateInfo::default().stage(vk::ShaderStageFlags::FRAGMENT).module(fs).name(entry),
+    ];
+    let vi = vk::PipelineVertexInputStateCreateInfo::default()
+        .vertex_binding_descriptions(bindings)
+        .vertex_attribute_descriptions(attrs);
+    let ia = vk::PipelineInputAssemblyStateCreateInfo::default()
+        .topology(vk::PrimitiveTopology::TRIANGLE_LIST);
+    let vp = vk::PipelineViewportStateCreateInfo::default().viewport_count(1).scissor_count(1);
+    let rast = vk::PipelineRasterizationStateCreateInfo::default()
+        .polygon_mode(vk::PolygonMode::FILL)
+        .cull_mode(cull)
+        .front_face(vk::FrontFace::COUNTER_CLOCKWISE)
+        .line_width(1.0);
+    let ms = vk::PipelineMultisampleStateCreateInfo::default().rasterization_samples(vk::SampleCountFlags::TYPE_1);
+    let ds = vk::PipelineDepthStencilStateCreateInfo::default()
+        .depth_test_enable(depth_test)
+        .depth_write_enable(depth_write)
+        .depth_compare_op(depth_cmp);
+    let att = vk::PipelineColorBlendAttachmentState::default()
+        .blend_enable(blend)
+        .src_color_blend_factor(vk::BlendFactor::SRC_ALPHA)
+        .dst_color_blend_factor(vk::BlendFactor::ONE_MINUS_SRC_ALPHA)
+        .color_blend_op(vk::BlendOp::ADD)
+        .src_alpha_blend_factor(vk::BlendFactor::ONE)
+        .dst_alpha_blend_factor(vk::BlendFactor::ONE_MINUS_SRC_ALPHA)
+        .alpha_blend_op(vk::BlendOp::ADD)
+        .color_write_mask(vk::ColorComponentFlags::RGBA);
+    let cb = vk::PipelineColorBlendStateCreateInfo::default()
+        .attachments(if depth_only { &[] } else { std::slice::from_ref(&att) });
+    let dyn_states = [vk::DynamicState::VIEWPORT, vk::DynamicState::SCISSOR];
+    let dy = vk::PipelineDynamicStateCreateInfo::default().dynamic_states(&dyn_states);
+
+    let pc_ranges: Vec<vk::PushConstantRange> = push
+        .into_iter()
+        .map(|(stage_flags, size)| vk::PushConstantRange { stage_flags, offset: 0, size })
+        .collect();
+    let layout_info = vk::PipelineLayoutCreateInfo::default()
+        .set_layouts(dsls)
+        .push_constant_ranges(&pc_ranges);
+    let layout = unsafe { dev.create_pipeline_layout(&layout_info, None).unwrap() };
+
+    let info = vk::GraphicsPipelineCreateInfo::default()
+        .stages(&stages)
+        .vertex_input_state(&vi)
+        .input_assembly_state(&ia)
+        .viewport_state(&vp)
+        .rasterization_state(&rast)
+        .multisample_state(&ms)
+        .depth_stencil_state(&ds)
+        .color_blend_state(&cb)
+        .dynamic_state(&dy)
+        .layout(layout)
+        .render_pass(rp)
+        .subpass(0);
+    let pipeline = unsafe { dev.create_graphics_pipelines(vk::PipelineCache::null(), &[info], None).unwrap()[0] };
+    unsafe {
+        dev.destroy_shader_module(vs, None);
+        dev.destroy_shader_module(fs, None);
+    }
+    PipelinePack { layout, pipeline }
 }
 
 const CUBE_VERTS: &[[f32; 6]] = &[
@@ -1046,78 +2263,3 @@ const CUBE_VERTS: &[[f32; 6]] = &[
     [-0.5, -0.5, -0.5,  0.0, -1.0,  0.0], [ 0.5, -0.5, -0.5,  0.0, -1.0,  0.0], [ 0.5, -0.5,  0.5,  0.0, -1.0,  0.0],
     [-0.5, -0.5, -0.5,  0.0, -1.0,  0.0], [ 0.5, -0.5,  0.5,  0.0, -1.0,  0.0], [-0.5, -0.5,  0.5,  0.0, -1.0,  0.0],
 ];
-
-unsafe fn make_sky_cube(gl: &glow::Context) -> (glow::VertexArray, i32) {
-    let verts: Vec<f32> = CUBE_VERTS.iter().flat_map(|v| [v[0], v[1], v[2]]).collect();
-    let vao = gl.create_vertex_array().unwrap();
-    let vbo = gl.create_buffer().unwrap();
-    gl.bind_vertex_array(Some(vao));
-    gl.bind_buffer(glow::ARRAY_BUFFER, Some(vbo));
-    let bytes = std::slice::from_raw_parts(verts.as_ptr() as *const u8, verts.len() * 4);
-    gl.buffer_data_u8_slice(glow::ARRAY_BUFFER, bytes, glow::STATIC_DRAW);
-    gl.enable_vertex_attrib_array(0);
-    gl.vertex_attrib_pointer_f32(0, 3, glow::FLOAT, false, 12, 0);
-    gl.bind_vertex_array(None);
-    (vao, 36)
-}
-
-unsafe fn make_instanced_box(gl: &glow::Context) -> (glow::VertexArray, glow::Buffer) {
-    let vao = gl.create_vertex_array().unwrap();
-    let vbo = gl.create_buffer().unwrap();
-    let inst_vbo = gl.create_buffer().unwrap();
-    gl.bind_vertex_array(Some(vao));
-    gl.bind_buffer(glow::ARRAY_BUFFER, Some(vbo));
-    let bytes = std::slice::from_raw_parts(CUBE_VERTS.as_ptr() as *const u8, CUBE_VERTS.len() * 24);
-    gl.buffer_data_u8_slice(glow::ARRAY_BUFFER, bytes, glow::STATIC_DRAW);
-    gl.enable_vertex_attrib_array(0);
-    gl.vertex_attrib_pointer_f32(0, 3, glow::FLOAT, false, 24, 0);
-    gl.enable_vertex_attrib_array(1);
-    gl.vertex_attrib_pointer_f32(1, 3, glow::FLOAT, false, 24, 12);
-
-    gl.bind_buffer(glow::ARRAY_BUFFER, Some(inst_vbo));
-    let stride = std::mem::size_of::<BoxInstance>() as i32;
-    for col in 0..4 {
-        let loc = 2 + col as u32;
-        gl.enable_vertex_attrib_array(loc);
-        gl.vertex_attrib_pointer_f32(loc, 4, glow::FLOAT, false, stride, col * 16);
-        gl.vertex_attrib_divisor(loc, 1);
-    }
-    gl.enable_vertex_attrib_array(6);
-    gl.vertex_attrib_pointer_f32(6, 4, glow::FLOAT, false, stride, 64);
-    gl.vertex_attrib_divisor(6, 1);
-    gl.enable_vertex_attrib_array(7);
-    gl.vertex_attrib_pointer_f32(7, 4, glow::FLOAT, false, stride, 80);
-    gl.vertex_attrib_divisor(7, 1);
-    gl.bind_vertex_array(None);
-    (vao, inst_vbo)
-}
-
-unsafe fn make_instanced_sprite(gl: &glow::Context) -> (glow::VertexArray, glow::Buffer) {
-    let corners: &[[f32; 2]] = &[
-        [-0.5, -0.5], [0.5, -0.5], [0.5, 0.5],
-        [-0.5, -0.5], [0.5, 0.5], [-0.5, 0.5],
-    ];
-    let vao = gl.create_vertex_array().unwrap();
-    let vbo = gl.create_buffer().unwrap();
-    let inst_vbo = gl.create_buffer().unwrap();
-    gl.bind_vertex_array(Some(vao));
-    gl.bind_buffer(glow::ARRAY_BUFFER, Some(vbo));
-    let bytes = std::slice::from_raw_parts(corners.as_ptr() as *const u8, corners.len() * 8);
-    gl.buffer_data_u8_slice(glow::ARRAY_BUFFER, bytes, glow::STATIC_DRAW);
-    gl.enable_vertex_attrib_array(0);
-    gl.vertex_attrib_pointer_f32(0, 2, glow::FLOAT, false, 8, 0);
-
-    gl.bind_buffer(glow::ARRAY_BUFFER, Some(inst_vbo));
-    let stride = std::mem::size_of::<SpriteInstance>() as i32;
-    gl.enable_vertex_attrib_array(1);
-    gl.vertex_attrib_pointer_f32(1, 4, glow::FLOAT, false, stride, 0);
-    gl.vertex_attrib_divisor(1, 1);
-    gl.enable_vertex_attrib_array(2);
-    gl.vertex_attrib_pointer_f32(2, 4, glow::FLOAT, false, stride, 16);
-    gl.vertex_attrib_divisor(2, 1);
-    gl.enable_vertex_attrib_array(3);
-    gl.vertex_attrib_pointer_f32(3, 4, glow::FLOAT, false, stride, 32);
-    gl.vertex_attrib_divisor(3, 1);
-    gl.bind_vertex_array(None);
-    (vao, inst_vbo)
-}

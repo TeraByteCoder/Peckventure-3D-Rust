@@ -2,7 +2,7 @@
 name = "peckventure-3d"
 version = "2.1.1"
 edition = "2021"
-description = "Peckventure 3D – Hochperformanter 1:1 Rust/OpenGL-3.3-Klon mit Greedy Meshing & Multi-Threading"
+description = "Peckventure 3D – Hochperformanter 1:1 Rust/Vulkan-Klon mit Greedy Meshing & Multi-Threading"
 license = "UNLICENSED"
 
 [features]
@@ -12,9 +12,7 @@ gamepad = ["dep:gilrs"]
 
 [dependencies]
 winit = { version = "0.30", default-features = false, features = ["rwh_06", "x11", "wayland", "wayland-dlopen", "wayland-csd-adwaita"] }
-glutin = { version = "0.32", default-features = false, features = ["egl", "glx", "x11", "wayland", "libloading"] }
-glutin-winit = "0.5"
-glow = "0.14"
+ash = "0.38"
 glam = "0.29"
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"

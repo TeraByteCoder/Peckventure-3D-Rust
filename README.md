@@ -22,17 +22,17 @@ Measured on the same machine (12 CPU threads, Intel UHD Graphics 630) with seed 
 
 > *Note: `3d/node_modules` / Electron are not installed in the test environment, so the original JavaScript baseline (`world.js`, `mesher.js`, `blocks.js`, `textures.js`) was benchmarked headless in Node.js V8 (`v26.15.1`).*
 
-| Metric | Original JS (Node.js V8 `v26.15.1`) | Rust 3D Release (`--bench`) | Speedup / Savings |
-|---|---:|---:|---:|
-| World generation | `10,704.16 ms` | **`125.80 ms`** | **~85× faster** |
-| Chunk meshing (678 sections, R=6, 1 thread) | `3,674.24 ms` (`5.419 ms/sec`) | **`209.92 ms`** (`0.310 ms/sec`) | **~17.5× faster** |
-| Chunk meshing (678 sections, R=6, 4 threads) | — (single-threaded) | **`69.64 ms`** (`0.103 ms/sec`) | **~52.8× faster** |
-| Quads (R=6, same seed) | `376,050` | **`343,145`** | **-8.8% quads** |
-| Mesh VRAM (R=6) | `27.26 MB` | **`24.87 MB`** | **-8.8% VRAM** |
-| Save serialization (`5.69 MB` Base64) | `340.43 ms` | **`27.84 ms`** | **~12.2× faster** |
-| Headless RSS RAM | `336.53 MB` (heap `120.94 MB`) | **`75.33 MB`** | **~4.5× less RAM** |
-| Live GUI RSS (Wayland + Mesa GL 3.3) | — | **`101.21 MB`** (13 threads) | — |
-| Release binary size | Browser / Electron + Three.js | **`3.3 MB`** | Single native binary |
+| Metric | Original JS (Node.js V8 `v26.15.1`) | Rust + OpenGL 3.3 Release (`--bench`) | Rust + Vulkan 1.2 Release (`--bench`) | Speedup / Savings |
+|---|---:|---:|---:|---:|
+| World generation | `10,704.16 ms` | `125.80 ms` | **`122.42 ms`** | **~87× faster** |
+| Chunk meshing (678 sections, R=6, 1 thread) | `3,674.24 ms` (`5.419 ms/sec`) | `209.92 ms` (`0.310 ms/sec`) | **`194.90 ms`** (`0.287 ms/sec`) | **~18.9× faster** |
+| Chunk meshing (678 sections, R=6, 4 threads) | — (single-threaded) | `69.64 ms` (`0.103 ms/sec`) | **`57.52 ms`** (`0.085 ms/sec`) | **~63.9× faster** |
+| Quads (R=6, same seed) | `376,050` | `343,145` | **`343,145`** | **-8.8% quads** |
+| Mesh VRAM (R=6) | `27.26 MB` | `24.87 MB` | **`24.87 MB`** | **-8.8% VRAM** |
+| Save serialization (`5.69 MB` Base64) | `340.43 ms` | `27.84 ms` | **`26.20 ms`** | **~13.0× faster** |
+| Headless RSS RAM | `336.53 MB` (heap `120.94 MB`) | `75.33 MB` | **`75.36 MB`** | **~4.5× less RAM** |
+| Live GUI RSS | — | `101.21 MB` (13 threads, Wayland + Mesa GL 3.3, diorama) | **`324.43 MB`** (15 threads, Quadro T2000 Vulkan 1.4 + validation layer + live `peckventure` world) | — |
+| Release binary size | Browser / Electron + Three.js | `3.3 MB` | **`3.3 MB`** | Single native binary |
 
 ## Getting Started
 ### Prerequisites

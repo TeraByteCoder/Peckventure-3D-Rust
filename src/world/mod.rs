@@ -2,6 +2,7 @@
 
 pub mod gen;
 pub mod light;
+pub mod lod;
 pub mod mesher;
 
 use crate::data::blocks::{BlockId, BLOCKS};
@@ -19,6 +20,16 @@ pub const NCZ: usize = WZ / CS; // 24
 pub const NCY: usize = WY / CS; // 6
 pub const NSEC: usize = NCX * NCZ * NCY; // 3456
 pub const TOTAL_VOXELS: usize = WX * WZ * WY; // 14,155,776
+
+/// Deterministischer FNV-1a-Hash: wandelt einen Text-Seed in einen `u32`-Welt-Seed um.
+pub fn seed_from_str(s: &str) -> u32 {
+    let mut h: u32 = 2_166_136_261;
+    for &b in s.as_bytes() {
+        h ^= b as u32;
+        h = h.wrapping_mul(16_777_619);
+    }
+    h.max(1)
+}
 
 #[inline]
 pub const fn sec_key(cx: usize, cy: usize, cz: usize) -> usize {

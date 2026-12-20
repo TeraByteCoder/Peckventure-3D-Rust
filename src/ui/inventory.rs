@@ -5,14 +5,13 @@ use crate::data::icons::IconAtlas;
 use crate::data::items::{ARMORS, BEAKS, RECIPES, WINGS};
 use crate::data::trades::TRADES;
 use crate::data::ui_col;
-use crate::engine::gl_ui::GlUi;
+use crate::engine::vk_ui::{UiTex, VkUi};
 use crate::engine::{Color, Input};
 use crate::game::{GameState, Overlay};
-use crate::gfx::GlRenderer;
 use crate::ui::{draw_button, draw_icon, draw_panel, draw_slot_bg};
 use crate::world::{WX, WZ};
 
-pub fn draw_inventory(ui: &mut GlUi, input: &Input, renderer: &GlRenderer, icons: &IconAtlas, gs: &mut GameState) {
+pub fn draw_inventory(ui: &mut VkUi, input: &Input, icons: &IconAtlas, gs: &mut GameState) {
     let vw = ui.vw;
     let vh = ui.vh;
     ui.rect(0.0, 0.0, vw, vh, Color::rgba_f(0, 0, 0, 0.55));
@@ -42,7 +41,7 @@ pub fn draw_inventory(ui: &mut GlUi, input: &Input, renderer: &GlRenderer, icons
         if hov { hovered = Some(i); }
         draw_slot_bg(ui, sx, sy, ss, gs.inv_drag == Some(i) || (row == 0 && gs.player.sel == col), hov);
         if let Some(slot) = gs.player.inv[i] {
-            draw_icon(ui, renderer.icon_tex, icons, slot.id.as_str(), sx + 2.0, sy + 2.0, ss - 4.0);
+            draw_icon(ui, icons, slot.id.as_str(), sx + 2.0, sy + 2.0, ss - 4.0);
             if slot.n > 1 {
                 ui.text(&slot.n.to_string(), sx + ss - 2.0, sy + ss - 8.0, Color::WHITE, 1, 2, Some(ui_col::SHADOW));
             }
@@ -111,7 +110,7 @@ pub fn draw_inventory(ui: &mut GlUi, input: &Input, renderer: &GlRenderer, icons
     }
 }
 
-pub fn draw_shop(ui: &mut GlUi, input: &Input, renderer: &GlRenderer, icons: &IconAtlas, gs: &mut GameState) {
+pub fn draw_shop(ui: &mut VkUi, input: &Input, icons: &IconAtlas, gs: &mut GameState) {
     let vw = ui.vw;
     let vh = ui.vh;
     ui.rect(0.0, 0.0, vw, vh, Color::rgba_f(0, 0, 0, 0.55));
@@ -132,10 +131,10 @@ pub fn draw_shop(ui: &mut GlUi, input: &Input, renderer: &GlRenderer, icons: &Ic
         let (gid, gn) = tr.give[0];
         let hov = input.in_rect(px + 6.0, ry, pw - 12.0, 18.0);
         ui.rect(px + 6.0, ry, pw - 12.0, 17.0, if hov && can { ui_col::WOOD3 } else { ui_col::WOOD2 });
-        draw_icon(ui, renderer.icon_tex, icons, gid.as_str(), px + 10.0, ry + 1.0, 15.0);
+        draw_icon(ui, icons, gid.as_str(), px + 10.0, ry + 1.0, 15.0);
         ui.text(&format!("{}× {}", gn, gid.def().name), px + 28.0, ry + 5.0, if can { ui_col::INK } else { ui_col::DIM }, 1, 0, Some(ui_col::SHADOW));
         ui.text("->", px + pw * 0.52, ry + 5.0, ui_col::GOLD, 1, 1, None);
-        draw_icon(ui, renderer.icon_tex, icons, tr.out.as_str(), px + pw * 0.58, ry + 1.0, 15.0);
+        draw_icon(ui, icons, tr.out.as_str(), px + pw * 0.58, ry + 1.0, 15.0);
         ui.text(&format!("{}× {}", tr.count, tr.out.def().name), px + pw * 0.58 + 18.0, ry + 5.0, ui_col::GREEN, 1, 0, Some(ui_col::SHADOW));
         if hov && input.mouse_lp && can {
             gs.trade(i);
@@ -143,7 +142,7 @@ pub fn draw_shop(ui: &mut GlUi, input: &Input, renderer: &GlRenderer, icons: &Ic
     }
 }
 
-pub fn draw_map(ui: &mut GlUi, input: &Input, renderer: &GlRenderer, gs: &mut GameState) {
+pub fn draw_map(ui: &mut VkUi, input: &Input, gs: &mut GameState) {
     let vw = ui.vw;
     let vh = ui.vh;
     ui.rect(0.0, 0.0, vw, vh, Color::rgba_f(0, 0, 0, 0.65));
@@ -160,7 +159,7 @@ pub fn draw_map(ui: &mut GlUi, input: &Input, renderer: &GlRenderer, gs: &mut Ga
     let cz = (gs.player.z / WZ as f32).clamp(span * 0.5, 1.0 - span * 0.5);
     let u0 = cx - span * 0.5;
     let v0 = cz - span * 0.5;
-    ui.image_uv(renderer.map_tex, mx, my, sz, sz, u0, v0, u0 + span, v0 + span, Color::WHITE);
+    ui.image_uv(UiTex::Map, mx, my, sz, sz, u0, v0, u0 + span, v0 + span, Color::WHITE);
     let px = mx + ((gs.player.x / WX as f32 - u0) / span) * sz;
     let pz = my + ((gs.player.z / WZ as f32 - v0) / span) * sz;
     ui.rect(px - 2.0, pz - 2.0, 4.0, 4.0, ui_col::GOLD);
